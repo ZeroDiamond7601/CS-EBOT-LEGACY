@@ -109,11 +109,7 @@ jobs:
 
   release:
     name: Publish the tagged release
-    # The initial R13 promotion creates its release tag after the package passes.
-    if: >-
-      github.event_name == 'push' &&
-      (github.ref_type == 'tag' ||
-       (github.ref == 'refs/heads/R13-stability' && github.event.head_commit.message == 'Publish eBot Legacy R13'))
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: package
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -129,30 +125,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
-            tag="$GITHUB_REF_NAME"
-            tag_options=(--verify-tag)
-          else
-            tag=R13
-            tag_options=(--target "$GITHUB_SHA")
-          fi
-          gh release create "$tag" \
+          gh release create "$GITHUB_REF_NAME" \
             dist/E-BOT.LEGACY.R13.zip dist/updated.source.code.zip \
-            --repo "$GITHUB_REPOSITORY" "${tag_options[@]}" \
-            --title "E-Bot Legacy $tag" --notes-file - <<'NOTES'
-          ## What's changed
-
-          - Hardened bot creation and removal, entity lifetimes, map transitions, and plugin shutdown.
-          - Added validation for waypoint files, bot commands, and engine messages. Existing R12 waypoints remain supported.
-          - Added waypoint-free navigation for Zombie Mod and configurable spacing between bot joins.
-          - Updated the shipped `ebot.cfg` and disabled password-based admin access by default.
-
-          ## Downloads
-
-          - `E-BOT.LEGACY.R13.zip` uses the original R12 layout. Extract the `ebot/` folder into `cstrike/addons/`. Existing servers can replace the plugin binary and keep their configs and waypoint files.
-          - `updated.source.code.zip` contains the R13 source, project files, configuration, and regression tests.
-
-          ## Verification
-
-          GitHub Actions passed the Linux i386 build targeting glibc 2.17, the Windows x86 build, AddressSanitizer checks on Windows, and archive packaging. Linux dedicated-server testing and sustained full-server play remain unverified.
-          NOTES
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            --title "E-Bot Legacy $GITHUB_REF_NAME"
