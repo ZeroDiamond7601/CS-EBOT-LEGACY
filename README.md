@@ -41,7 +41,9 @@ Restart the server and run `meta list` to verify that eBot loaded.
 
 ## Configuration
 
-Copy the settings you want from the examples into `cstrike/addons/ebot/ebot.cfg`.
+For a fresh install, copy the full config to `cstrike/addons/ebot/ebot.cfg`. [R12-stability config](configs/ebot.cfg)
+
+If you already have a tuned config, merge the settings you want from the examples below and remove the retired `ebot_analyze_create_camp_waypoints` setting. Leave `ebot_password` empty if you do not use password-based admin access, or set a custom password on your server.
 
 - [Bot join delay](configs/ebot-join-delay.cfg) sets the spacing between joins.
 - [Waypoint-free Zombie Mod](configs/ebot-waypoint-free.cfg) enables local navigation and disables waypoint downloads and automatic analysis for testing. To apply it to one map, put the settings in `cstrike/maps/<map>_ebot.cfg`.
