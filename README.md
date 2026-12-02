@@ -28,9 +28,8 @@ Open `project/ebot.sln` in Visual Studio with the Windows SDK and C++ Clang tool
 ## Install with Metamod
 
 1. Install Metamod for your Counter-Strike server.
-2. On a fresh install, copy the upstream R12 `ebot` addon folder into `cstrike/addons/`. On an existing install, keep your configs and waypoint files.
-3. Copy the binary built from this branch into `cstrike/addons/ebot/dlls/`.
-4. Add the line for your operating system to `cstrike/addons/metamod/plugins.ini`.
+2. For a fresh install, extract the `ebot/` folder from `E-BOT.LEGACY.R12.zip` into `cstrike/addons/`. For an existing install, replace the plugin binary in `cstrike/addons/ebot/dlls/` and keep your configs and waypoint files. [Releases](https://github.com/ZeroDiamond7601/CS-EBOT-LEGACY/releases)
+3. Add the line for your operating system to `cstrike/addons/metamod/plugins.ini`.
 
 ```ini
 linux addons/ebot/dlls/ebot.so
@@ -47,6 +46,13 @@ If you already have a tuned config, merge the settings you want from the example
 
 - [Bot join delay](configs/ebot-join-delay.cfg) sets the spacing between joins.
 - [Waypoint-free Zombie Mod](configs/ebot-waypoint-free.cfg) enables local navigation and disables waypoint downloads and automatic analysis for testing. To apply it to one map, put the settings in `cstrike/maps/<map>_ebot.cfg`.
+
+## GitHub Actions and releases
+
+Pushes and pull requests for `R12-stability` build both 32-bit plugins, run the Windows AddressSanitizer checks, and upload both archives as workflow artifacts. Push a tag such as `R12-stability-v1` from this branch to publish the archives on GitHub Releases.
+
+- `E-BOT.LEGACY.R12.zip` contains the original `ebot/` addon layout with both new binaries in `ebot/dlls/`, the updated `ebot.cfg`, and the bundled R12 configs and waypoints.
+- `updated.source.code.zip` contains the `include/`, `project/`, and `source/` directories at the archive root, alongside the updated config, regression test source, README, and license.
 
 ## Verification
 
