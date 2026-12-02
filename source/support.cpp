@@ -34,7 +34,7 @@ ConVar ebot_ignore_enemies("ebot_ignore_enemies", "0");
 ConVar ebot_zp_delay_custom("ebot_zp_delay_custom", "0.0");
 ConVar ebot_auto_gamemode("ebot_auto_gamemode", "1");
 
-void TraceLine(const Vector& start, const Vector& end, const bool ignoreMonsters, const bool ignoreGlass, edict_t* ignoreEntity, TraceResult* ptr)
+void TraceLine(const Vector& start, const Vector& end, bool ignoreMonsters, bool ignoreGlass, edict_t* ignoreEntity, TraceResult* ptr)
 {
 	// this function traces a line dot by dot, starting from vecStart in the direction of vecEnd,
 	// ignoring or not monsters (depending on the value of IGNORE_MONSTERS, true or false), and stops
@@ -48,7 +48,7 @@ void TraceLine(const Vector& start, const Vector& end, const bool ignoreMonsters
 	(*g_engfuncs.pfnTraceLine) (start, end, (ignoreMonsters ? 1 : 0) | (ignoreGlass ? 0x100 : 0), ignoreEntity, ptr);
 }
 
-void TraceLine(const Vector& start, const Vector& end, const bool ignoreMonsters, edict_t* ignoreEntity, TraceResult* ptr)
+void TraceLine(const Vector& start, const Vector& end, bool ignoreMonsters, edict_t* ignoreEntity, TraceResult* ptr)
 {
 	// this function traces a line dot by dot, starting from vecStart in the direction of vecEnd,
 	// ignoring or not monsters (depending on the value of IGNORE_MONSTERS, true or false), and stops
@@ -61,7 +61,7 @@ void TraceLine(const Vector& start, const Vector& end, const bool ignoreMonsters
 	(*g_engfuncs.pfnTraceLine) (start, end, ignoreMonsters ? 1 : 0, ignoreEntity, ptr);
 }
 
-void TraceHull(const Vector& start, const Vector& end, const bool ignoreMonsters, const int hullNumber, edict_t* ignoreEntity, TraceResult* ptr)
+void TraceHull(const Vector& start, const Vector& end, bool ignoreMonsters, int hullNumber, edict_t* ignoreEntity, TraceResult* ptr)
 {
 	// this function traces a hull dot by dot, starting from vecStart in the direction of vecEnd,
 	// ignoring or not monsters (depending on the value of IGNORE_MONSTERS, true or
@@ -77,14 +77,28 @@ void TraceHull(const Vector& start, const Vector& end, const bool ignoreMonsters
 	(*g_engfuncs.pfnTraceHull) (start, end, ignoreMonsters ? 1 : 0, hullNumber, ignoreEntity, ptr);
 }
 
-int16_t FixedSigned16(const float value, const float scale)
+uint16 FixedUnsigned16(float value, float scale)
 {
-	return static_cast<int16_t>(cclamp(static_cast<int>(value * scale), -32768, 32767));
+	int output = (static_cast <int> (value * scale));
+
+	if (output < 0)
+		output = 0;
+	else if (output > 0xffff)
+		output = 0xffff;
+
+	return static_cast <uint16> (output);
 }
 
-uint16_t FixedUnsigned16(const float value, const float scale)
+short FixedSigned16(float value, float scale)
 {
-	return static_cast<uint16_t>(cclamp(static_cast<int>(value * scale), 0, 65535));
+	int output = (static_cast <int> (value * scale));
+
+	if (output > 32767)
+		output = 32767;
+	else if (output < -32768)
+		output = -32768;
+
+	return static_cast <short> (output);
 }
 
 bool IsAlive(edict_t* ent)
@@ -95,22 +109,26 @@ bool IsAlive(edict_t* ent)
 	return (ent->v.deadflag == DEAD_NO) && (ent->v.health > 0) && (ent->v.movetype != MOVETYPE_NOCLIP);
 }
 
-float GetShootingConeDeviation(edict_t* ent, const Vector position)
+float GetShootingConeDeviation(edict_t* ent, Vector* position)
 {
 	if (FNullEnt(ent))
 		return 0.0f;
 
+	const Vector& dir = (*position - (GetEntityOrigin(ent) + ent->v.view_ofs)).Normalize();
 	MakeVectors(ent->v.v_angle);
-	return g_pGlobals->v_forward | (position - (GetEntityOrigin(ent) + ent->v.view_ofs)).Normalize();
+
+	// he's facing it, he meant it
+	return g_pGlobals->v_forward | dir;
 }
 
-bool IsInViewCone(const Vector origin, edict_t* ent)
+bool IsInViewCone(Vector origin, edict_t* ent)
 {
 	if (FNullEnt(ent))
 		return true;
 
 	MakeVectors(ent->v.v_angle);
-	if (((origin - (GetEntityOrigin(ent) + ent->v.view_ofs)).Normalize() | g_pGlobals->v_forward) > ccosf(((ent->v.fov > 0 ? ent->v.fov : 90.0f) * 0.5f) * 0.01745329251f))
+
+	if (((origin - (GetEntityOrigin(ent) + ent->v.view_ofs)).Normalize() | g_pGlobals->v_forward) >= ccosf(((ent->v.fov > 0 ? ent->v.fov : 90.0f) * 0.5f) * (Math::MATH_PI * 0.00555555555f)))
 		return true;
 
 	return false;
@@ -128,7 +146,7 @@ bool IsVisible(const Vector& origin, edict_t* ent)
 }
 
 // return walkable position on ground
-Vector GetWalkablePosition(const Vector& origin, edict_t* ent, const bool returnNullVec)
+Vector GetWalkablePosition(const Vector& origin, edict_t* ent, bool returnNullVec)
 {
 	TraceResult tr{};
 	TraceLine(origin, Vector(origin.x, origin.y, -999999.0f), true, false, ent, &tr);
@@ -143,7 +161,7 @@ Vector GetWalkablePosition(const Vector& origin, edict_t* ent, const bool return
 }
 
 // same with GetWalkablePosition but gets nearest walkable position
-Vector GetNearestWalkablePosition(const Vector& origin, edict_t* ent, const bool returnNullVec)
+Vector GetNearestWalkablePosition(const Vector& origin, edict_t* ent, bool returnNullVec)
 {
 	TraceResult tr{};
 	TraceLine(origin, Vector(origin.x, origin.y, -999999.0f), true, false, ent, &tr);
@@ -158,10 +176,8 @@ Vector GetNearestWalkablePosition(const Vector& origin, edict_t* ent, const bool
 	else
 		FirstOrigin = nullvec;
 
-	if (g_numWaypoints > 0)
-		SecondOrigin = g_waypoint->GetPath(g_waypoint->FindNearest(origin))->origin; // get nearest waypoint for walk
-	else
-		SecondOrigin = nullvec;
+	const Path* waypoint = g_waypoint->GetPath(g_waypoint->FindNearest(origin));
+	SecondOrigin = waypoint != nullptr ? waypoint->origin : nullvec;
 
 	if (FirstOrigin == nullvec)
 		BestOrigin = SecondOrigin;
@@ -201,7 +217,7 @@ Vector GetTopOrigin(edict_t* ent)
 	if (FNullEnt(ent))
 		return nullvec;
 
-	const Vector origin = GetEntityOrigin(ent);
+	Vector origin = GetEntityOrigin(ent);
 	Vector topOrigin = origin + ent->v.maxs;
 	if (topOrigin.z < origin.z)
 		topOrigin = origin + ent->v.mins;
@@ -216,7 +232,7 @@ Vector GetBottomOrigin(edict_t* ent)
 	if (FNullEnt(ent))
 		return nullvec;
 
-	const Vector origin = GetEntityOrigin(ent);
+	Vector origin = GetEntityOrigin(ent);
 	Vector bottomOrigin = origin + ent->v.mins;
 	if (bottomOrigin.z > origin.z)
 		bottomOrigin = origin + ent->v.maxs;
@@ -233,9 +249,10 @@ Vector GetPlayerHeadOrigin(edict_t* ent)
 		return nullvec;
 
 	Vector headOrigin = GetTopOrigin(ent);
+
 	if (!(ent->v.flags & FL_DUCKING))
 	{
-		const Vector origin = GetEntityOrigin(ent);
+		Vector origin = GetEntityOrigin(ent);
 		float hbDistance = headOrigin.z - origin.z;
 		hbDistance *= 0.4f;
 		headOrigin.z -= hbDistance;
@@ -252,37 +269,42 @@ void DisplayMenuToClient(edict_t* ent, MenuText* menu)
 		return;
 
 	const int clientIndex = ENTINDEX(ent) - 1;
+	const int messageId = g_netMsg->GetId(NETMSG_SHOWMENU);
+	if (clientIndex < 0 || clientIndex >= engine->GetMaxClients() || !g_sendMessage || messageId <= 0)
+		return;
+
 	if (menu != nullptr)
 	{
 		String tempText = String(menu->menuText);
 		tempText.Replace("\v", "\n");
 
-		char* text = tempText;
-		tempText = String(text);
+		for (int i = 0; i <= 9; ++i)
+		{
+			char item[] = "0.";
+			char colored[] = "\\r0.\\w";
+			item[0] = colored[2] = static_cast<char>('0' + i);
+			tempText.Replace(item, colored);
+		}
 
-		// make menu looks best
-		int i;
-		for (i = 0; i <= 9; i++)
-			tempText.Replace(FormatBuffer("%d.", i), FormatBuffer("\\r%d.\\w", i));
-
-		text = tempText;
-
+		const char* text = tempText.GetBuffer();
 		while (cstrlen(text) >= 64)
 		{
-			MESSAGE_BEGIN(MSG_ONE_UNRELIABLE, g_netMsg->GetId(NETMSG_SHOWMENU), nullptr, ent);
+			MESSAGE_BEGIN(MSG_ONE_UNRELIABLE, messageId, nullptr, ent);
 			WRITE_SHORT(menu->validSlots);
 			WRITE_CHAR(-1);
 			WRITE_BYTE(1);
 
-			for (i = 0; i <= 63; i++)
-				WRITE_CHAR(text[i]);
+			char chunk[65];
+			memcpy(chunk, text, 64);
+			chunk[64] = '\0';
+			WRITE_STRING(chunk);
 
 			MESSAGE_END();
 
 			text += 64;
 		}
 
-		MESSAGE_BEGIN(MSG_ONE_UNRELIABLE, g_netMsg->GetId(NETMSG_SHOWMENU), nullptr, ent);
+		MESSAGE_BEGIN(MSG_ONE_UNRELIABLE, messageId, nullptr, ent);
 		WRITE_SHORT(menu->validSlots);
 		WRITE_CHAR(-1);
 		WRITE_BYTE(0);
@@ -293,7 +315,7 @@ void DisplayMenuToClient(edict_t* ent, MenuText* menu)
 	}
 	else
 	{
-		MESSAGE_BEGIN(MSG_ONE_UNRELIABLE, g_netMsg->GetId(NETMSG_SHOWMENU), nullptr, ent);
+		MESSAGE_BEGIN(MSG_ONE_UNRELIABLE, messageId, nullptr, ent);
 		WRITE_SHORT(0);
 		WRITE_CHAR(0);
 		WRITE_BYTE(0);
@@ -306,6 +328,82 @@ void DisplayMenuToClient(edict_t* ent, MenuText* menu)
 	CLIENT_COMMAND(ent, "speak \"player/geiger1\"\n"); // Stops others from hearing menu sounds..
 }
 
+// this function draw spraypaint depending on the tracing results
+void DecalTrace(entvars_t* pev, TraceResult* trace, int logotypeIndex)
+{
+	if (FNullEnt(pev) || trace == nullptr)
+		return;
+
+	static const char* const logotypes[] = {"{biohaz", "{graf004", "{graf005", "{lambda06", "{target", "{hand1"};
+	if (logotypeIndex < 0 || logotypeIndex >= ARRAYSIZE_HLSDK(logotypes))
+		logotypeIndex = 3;
+
+	int entityIndex = -1, message = TE_DECAL;
+	int decalIndex = (*g_engfuncs.pfnDecalIndex) (logotypes[logotypeIndex]);
+
+	if (decalIndex < 0)
+		decalIndex = (*g_engfuncs.pfnDecalIndex) ("{lambda06");
+
+	if (trace->flFraction == 1.0f)
+		return;
+
+	if (!FNullEnt(trace->pHit))
+	{
+		if (trace->pHit->v.solid == SOLID_BSP || trace->pHit->v.movetype == MOVETYPE_PUSHSTEP)
+			entityIndex = ENTINDEX(trace->pHit);
+		else
+			return;
+	}
+	else
+		entityIndex = 0;
+
+	if (entityIndex != 0)
+	{
+		if (decalIndex > 255)
+		{
+			message = TE_DECALHIGH;
+			decalIndex -= 256;
+		}
+	}
+	else
+	{
+		message = TE_WORLDDECAL;
+
+		if (decalIndex > 255)
+		{
+			message = TE_WORLDDECALHIGH;
+			decalIndex -= 256;
+		}
+	}
+
+	if (logotypes[logotypeIndex][0] == '{')
+	{
+		MESSAGE_BEGIN(MSG_BROADCAST, SVC_TEMPENTITY);
+		WRITE_BYTE(TE_PLAYERDECAL);
+		WRITE_BYTE(ENTINDEX(ENT(pev)));
+		WRITE_COORD(trace->vecEndPos.x);
+		WRITE_COORD(trace->vecEndPos.y);
+		WRITE_COORD(trace->vecEndPos.z);
+		WRITE_SHORT(static_cast <short> (ENTINDEX(trace->pHit)));
+		WRITE_BYTE(decalIndex);
+		MESSAGE_END();
+	}
+	else
+	{
+		MESSAGE_BEGIN(MSG_BROADCAST, SVC_TEMPENTITY);
+		WRITE_BYTE(message);
+		WRITE_COORD(trace->vecEndPos.x);
+		WRITE_COORD(trace->vecEndPos.y);
+		WRITE_COORD(trace->vecEndPos.z);
+		WRITE_BYTE(decalIndex);
+
+		if (entityIndex)
+			WRITE_SHORT(entityIndex);
+
+		MESSAGE_END();
+	}
+}
+
 // this function free's all allocated memory
 void FreeLibraryMemory(void)
 {
@@ -313,62 +411,82 @@ void FreeLibraryMemory(void)
 	g_waypoint->Initialize(); // frees waypoint data
 }
 
-bool SetEntityAction(const int index, const int team, const int action)
+bool SetEntityAction(int index, int team, int action)
 {
-	int i;
 	if (index == -1)
 	{
-		for (i = 0; i < entityNum; i++)
+		for (int i = 0; i < entityNum; i++)
 			SetEntityActionData(i);
-		return 1;
+		return true;
+	}
+
+	if (g_pGlobals == nullptr || index <= 0 || index >= g_pGlobals->maxEntities)
+		return false;
+
+	if (action == -1)
+	{
+		for (int i = 0; i < entityNum; ++i)
+		{
+			if (g_entityId[i] != index)
+				continue;
+			SetEntityActionData(i);
+			return true;
+		}
+		return false;
 	}
 
 	edict_t* entity = INDEXENT(index);
-	if (FNullEnt(entity) || !IsAlive(entity))
-		return -1;
+	if (FNullEnt(entity) || entity->free || !IsAlive(entity) || IsValidPlayer(entity))
+		return false;
 
-	if (IsValidPlayer(entity))
-		return -1;
-
-	for (i = 0; i < entityNum; i++)
+	int freeSlot = -1;
+	for (int i = 0; i < entityNum; ++i)
 	{
 		if (g_entityId[i] == index)
 		{
-			if (action != -1)
-			{
-				if (team != g_entityTeam[i] || action != g_entityAction[i])
-					SetEntityActionData(i, index, team, action);
-			}
-			else
-				SetEntityActionData(i);
-
-			return 1;
+			if (team != g_entityTeam[i] || action != g_entityAction[i] || g_entitySerial[i] != entity->serialnumber)
+				SetEntityActionData(i, index, team, action, entity->serialnumber);
+			return true;
 		}
+		if (freeSlot == -1 && GetTrackedEntity(i) == nullptr)
+			freeSlot = i;
 	}
 
-	if (action == -1)
-		return -1;
-
-	for (i = 0; i < entityNum; i++)
-	{
-		if (g_entityId[i] == -1)
-		{
-			SetEntityActionData(i, index, team, action);
-			return 1;
-		}
-	}
-
-	return -1;
+	if (freeSlot == -1)
+		return false;
+	SetEntityActionData(freeSlot, index, team, action, entity->serialnumber);
+	return true;
 }
 
-void SetEntityActionData(const int i, const int index, const int team, const int action)
+edict_t* GetTrackedEntity(int slot)
+{
+	if (slot < 0 || slot >= entityNum || g_pGlobals == nullptr)
+		return nullptr;
+	const int index = g_entityId[slot];
+	if (index <= 0 || index >= g_pGlobals->maxEntities)
+		return nullptr;
+	edict_t* entity = INDEXENT(index);
+	if (FNullEnt(entity) || entity->free || entity->serialnumber != g_entitySerial[slot])
+		return nullptr;
+	return entity;
+}
+
+void SetEntityActionData(int i, int index, int team, int action, int serial)
 {
 	g_entityId[i] = index;
+	g_entitySerial[i] = serial;
 	g_entityTeam[i] = team;
 	g_entityAction[i] = action;
 	g_entityWpIndex[i] = -1;
 	g_entityGetWpOrigin[i] = nullvec;
 	g_entityGetWpTime[i] = 0.0f;
+}
+
+static const char* const* fakeCommandArguments;
+
+const char* GetFakeCommandArgument(int index)
+{
+	return fakeCommandArguments != nullptr && index >= 0 && index < g_fakeArgc ? fakeCommandArguments[index] : "";
 }
 
 void FakeClientCommand(edict_t* fakeClient, const char* format, ...)
@@ -379,71 +497,91 @@ void FakeClientCommand(edict_t* fakeClient, const char* format, ...)
 	// supply directly the whole string as if you were typing it in the bot's "console". It
 	// is supposed to work exactly like the pfnClientCommand (server-sided client command).
 
-	if (!IsValidBot(fakeClient))
+	if (!IsValidBot(fakeClient) || format == nullptr)
 		return;
 
 	va_list ap;
-	char command[256];
-	int stop, i, stringIndex = 0;
+	char command[sizeof(g_fakeArgv)];
 
 	va_start(ap, format);
-	vsnprintf(command, sizeof(command), format, ap);
+	const int length = vsnprintf(command, sizeof(command), format, ap);
 	va_end(ap);
 
-	if (IsNullString(command))
+	if (length <= 0 || static_cast<size_t>(length) >= sizeof(command))
 		return;
 
-	g_isFakeCommand = true;
-	const int length = cstrlen(command);
-	int start, index;
-
-	while (stringIndex < length)
+	struct CommandContext
 	{
-		start = stringIndex;
-		while (stringIndex < length && command[stringIndex] != ';')
-			stringIndex++;
+		bool active = g_isFakeCommand;
+		int argc = g_fakeArgc;
+		const char* const* arguments = fakeCommandArguments;
+		char argv[sizeof(g_fakeArgv)];
 
-		if (command[stringIndex - 1] == '\n')
-			stop = stringIndex - 2;
-		else
-			stop = stringIndex - 1;
-
-		for (i = start; i <= stop; i++)
-			g_fakeArgv[i - start] = command[i];
-
-		g_fakeArgv[i - start] = 0;
-		stringIndex++;
-		index = 0;
-		g_fakeArgc = 0;
-
-		while (index < i - start)
+		CommandContext() { memcpy(argv, g_fakeArgv, sizeof(argv)); }
+		~CommandContext()
 		{
-			while (index < i - start && g_fakeArgv[index] == ' ')
-				index++;
-
-			if (g_fakeArgv[index] == '"')
-			{
-				index++;
-				while (index < i - start && g_fakeArgv[index] != '"')
-					index++;
-
-				index++;
-			}
-			else
-			{
-				while (index < i - start && g_fakeArgv[index] != ' ')
-					index++;
-			}
-
-			g_fakeArgc++;
+			memcpy(g_fakeArgv, argv, sizeof(argv));
+			g_fakeArgc = argc;
+			g_isFakeCommand = active;
+			fakeCommandArguments = arguments;
 		}
-
-		MDLL_ClientCommand(fakeClient);
+	} context;
+	g_isFakeCommand = true;
+	const int serial = fakeClient->serialnumber;
+	const auto isSpace = [](char ch) { return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'; };
+	for (int start = 0; start < length;)
+	{
+		int stop = start;
+		bool quoted = false;
+		for (; stop < length; ++stop)
+		{
+			if (command[stop] == '"')
+				quoted = !quoted;
+			else if (command[stop] == ';' && !quoted)
+				break;
+		}
+		const int next = stop + 1;
+		while (start < stop && isSpace(command[start]))
+			++start;
+		while (stop > start && isSpace(command[stop - 1]))
+			--stop;
+		if (start < stop)
+		{
+			const int size = stop - start;
+			memcpy(g_fakeArgv, command + start, size);
+			g_fakeArgv[size] = '\0';
+			g_fakeArgc = 0;
+			char words[sizeof(g_fakeArgv)];
+			const char* arguments[sizeof(g_fakeArgv) / 2 + 1];
+			char* word = words;
+			for (int i = start; i < stop;)
+			{
+				arguments[g_fakeArgc++] = word;
+				if (command[i] == '"')
+				{
+					++i;
+					while (i < stop && command[i] != '"')
+						*word++ = command[i++];
+					if (i < stop)
+						++i;
+				}
+				else
+				{
+					while (i < stop && !isSpace(command[i]))
+						*word++ = command[i++];
+				}
+				*word++ = '\0';
+				while (i < stop && isSpace(command[i]))
+					++i;
+			}
+			if (fakeClient->free || fakeClient->serialnumber != serial || !IsValidBot(fakeClient))
+				return;
+			fakeCommandArguments = arguments;
+			MDLL_ClientCommand(fakeClient);
+			fakeCommandArguments = context.arguments;
+		}
+		start = next;
 	}
-
-	g_fakeArgv[0] = 0;
-	g_isFakeCommand = false;
-	g_fakeArgc = 0;
 }
 
 const char* GetField(const char* string, int fieldId, bool endLine)
@@ -465,6 +603,8 @@ const char* GetField(const char* string, int fieldId, bool endLine)
 	int length, i, index = 0, fieldCount = 0, start, stop;
 
 	field[0] = 0; // reset field
+	if (string == nullptr || fieldId < 0)
+		return field;
 	length = cstrlen(string); // get length of string
 
 	// while we have not reached end of line
@@ -498,7 +638,7 @@ const char* GetField(const char* string, int fieldId, bool endLine)
 		// is this field we just processed the wanted one ?
 		if (fieldCount == fieldId)
 		{
-			for (i = start; i <= stop; i++)
+			for (i = start; i <= stop && i - start < static_cast<int>(sizeof(field)) - 1; i++)
 				field[i - start] = string[i]; // store the field value in a string
 
 			field[i - start] = 0; // terminate the string
@@ -509,17 +649,27 @@ const char* GetField(const char* string, int fieldId, bool endLine)
 	}
 
 	if (endLine)
-		field[cstrlen(field) - 1] = 0;
+	{
+		int used = cstrlen(field);
+		while (used > 0 && (field[used - 1] == '\n' || field[used - 1] == '\r'))
+			field[--used] = '\0';
+	}
 
 	cstrtrim(field);
-	return field; // returns the wanted field
+
+	return (&field[0]); // returns the wanted field
 }
 
-char* GetModName(void)
+const char* GetModName(void)
 {
-	static char modName[256];
+	static char modName[MAX_PATH];
+
+	modName[0] = '\0';
 	GET_GAME_DIR(modName); // ask the engine for the MOD directory path
+	modName[sizeof(modName) - 1] = '\0';
 	int length = cstrlen(modName); // get the length of the returned string
+	if (length == 0)
+		return modName;
 
 	// format the returned string to get the last directory name
 	int stop = length - 1;
@@ -538,14 +688,14 @@ char* GetModName(void)
 		modName[length - start] = modName[length];
 
 	modName[length - start] = 0; // terminate the string
-	return modName;
+
+	return &modName[0];
 }
 
 // Create a directory tree
 void CreatePath(char* path)
 {
-	char* ofs;
-	for (ofs = path + 1; *ofs; ofs++)
+	for (char* ofs = path + 1; *ofs; ofs++)
 	{
 		if (*ofs == '/')
 		{
@@ -572,19 +722,17 @@ void RoundInit(void)
 	g_roundEnded = false;
 	g_audioTime = 0.0f;
 
-	for (const auto& client : g_clients)
+	for (int i = 0; i < ARRAYSIZE_HLSDK(g_clients); ++i)
 	{
-		if (client.index < 0)
-			continue;
+		if (Bot* bot = g_botManager->GetBot(i))
+			bot->NewRound();
 
-		if (g_botManager->GetBot(client.index) != nullptr)
-			g_botManager->GetBot(client.index)->NewRound();
-
-		g_radioSelect[client.index] = 0;
+		g_radioSelect[i] = 0;
 	}
 
 	g_bombSayString = false;
 	g_timeBombPlanted = 0.0f;
+	g_timeNextBombUpdate = 0.0f;
 
 	g_leaderChoosen[TEAM_COUNTER] = false;
 	g_leaderChoosen[TEAM_TERRORIST] = false;
@@ -593,6 +741,7 @@ void RoundInit(void)
 	g_lastRadioTime[1] = 0.0f;
 	g_botsCanPause = false;
 
+	g_waypoint->ClearGoalScore();
 	g_waypoint->SetBombPosition(true);
 
 	if (g_gameVersion != HALFLIFE)
@@ -620,41 +769,17 @@ void RoundInit(void)
 		SetGameMode(MODE_DM);
 		g_mapType |= MAP_DE;
 	}
-
-	Bot* botLeader;
-	if (!g_leaderChoosen[TEAM_TERRORIST])
-	{
-		botLeader = g_botManager->GetHighestSkillBot(TEAM_TERRORIST);
-		if (botLeader != nullptr)
-		{
-			botLeader->m_isLeader = true;
-			if (chanceof(10))
-				botLeader->PlayChatterMessage(ChatterMessage::Happy);
-			else if (chanceof(40))
-				botLeader->RadioMessage(Radio_FollowMe);
-		}
-	}
-
-	if (!g_leaderChoosen[TEAM_COUNTER])
-	{
-		botLeader = g_botManager->GetHighestSkillBot(TEAM_COUNTER);
-		if (botLeader != nullptr)
-		{
-			botLeader->m_isLeader = true;
-			if (chanceof(10))
-				botLeader->PlayChatterMessage(ChatterMessage::Happy);
-			else if (chanceof(40))
-				botLeader->RadioMessage(Radio_FollowMe);
-		}
-	}
 }
 
 void AutoLoadGameMode(void)
 {
+	if (!g_isMetamod)
+		return;
+
 	if (!ebot_auto_gamemode.GetBool())
 		return;
 
-	static uint8_t checkShowTextTime = 0;
+	static int checkShowTextTime = 0;
 	checkShowTextTime++;
 
 	// CS:BTE Support 
@@ -710,6 +835,7 @@ void AutoLoadGameMode(void)
 				if (i == 3 || i == 9)
 				{
 					ServerPrint("***** E-BOT not support the mode now :( *****");
+
 					SetGameMode(MODE_TDM);
 				}
 				else
@@ -744,7 +870,7 @@ void AutoLoadGameMode(void)
 	}
 	else
 	{
-		cvar_t* zpCvar = g_engfuncs.pfnCVarGetPointer("zp_delay");
+		auto zpCvar = g_engfuncs.pfnCVarGetPointer("zp_delay");
 		if (zpCvar == nullptr)
 			zpCvar = g_engfuncs.pfnCVarGetPointer("zp_gamemode_delay");
 
@@ -773,8 +899,8 @@ void AutoLoadGameMode(void)
 	}
 
 	// Base Builder
-	const cvar_t* bbCvar = g_engfuncs.pfnCVarGetPointer("bb_buildtime");
-	const cvar_t* bbCvar2 = g_engfuncs.pfnCVarGetPointer("bb_preptime");
+	const auto bbCvar = g_engfuncs.pfnCVarGetPointer("bb_buildtime");
+	const auto bbCvar2 = g_engfuncs.pfnCVarGetPointer("bb_preptime");
 	if (bbCvar != nullptr && bbCvar2 != nullptr)
 	{
 		if (checkShowTextTime < 3 || GetGameMode() != MODE_ZP)
@@ -814,7 +940,7 @@ void AutoLoadGameMode(void)
 	}
 
 	// Zombie Hell
-	const cvar_t* zhCvar = g_engfuncs.pfnCVarGetPointer("zh_zombie_maxslots");
+	const auto zhCvar = g_engfuncs.pfnCVarGetPointer("zh_zombie_maxslots");
 	if (zhCvar != nullptr && zhCvar->value > 0.0f)
 	{
 		if (checkShowTextTime < 3 || GetGameMode() != MODE_ZH)
@@ -828,7 +954,7 @@ void AutoLoadGameMode(void)
 		return;
 	}
 
-	const cvar_t* bhCvar = g_engfuncs.pfnCVarGetPointer("bh_starttime");
+	const auto bhCvar = g_engfuncs.pfnCVarGetPointer("bh_starttime");
 	if (bhCvar != nullptr)
 	{
 		if (checkShowTextTime < 3 || GetGameMode() != MODE_ZP)
@@ -844,10 +970,10 @@ void AutoLoadGameMode(void)
 		return;
 	}
 
-	const cvar_t* dmActive = g_engfuncs.pfnCVarGetPointer("csdm_active");
+	const auto dmActive = g_engfuncs.pfnCVarGetPointer("csdm_active");
 	if (dmActive != nullptr && dmActive->value > 0.0f)
 	{
-		const cvar_t* freeForAll = g_engfuncs.pfnCVarGetPointer("mp_freeforall");
+		const auto freeForAll = g_engfuncs.pfnCVarGetPointer("mp_freeforall");
 		if (freeForAll != nullptr && freeForAll->value > 0.0f)
 		{
 			if (checkShowTextTime < 3 || GetGameMode() != MODE_DM)
@@ -867,8 +993,30 @@ void AutoLoadGameMode(void)
 			ServerPrint("*** E-BOT Auto Game Mode Setting: N/A ***");
 	}
 }
+// returns if weapon can pierce through a wall
+bool IsWeaponShootingThroughWall(int id)
+{
+	if (g_gameVersion == HALFLIFE)
+		return false;
 
-void SetGameMode(const int gamemode)
+	int i = 0;
+	while (g_weaponSelect[i].id)
+	{
+		if (g_weaponSelect[i].id == id)
+		{
+			if (g_weaponSelect[i].shootsThru)
+				return true;
+
+			return false;
+		}
+
+		i++;
+	}
+
+	return false;
+}
+
+void SetGameMode(int gamemode)
 {
 	ebot_gamemod.SetInt(gamemode);
 }
@@ -883,6 +1031,23 @@ bool IsDeathmatchMode(void)
 	return (ebot_gamemod.GetInt() == MODE_DM || ebot_gamemod.GetInt() == MODE_TDM);
 }
 
+bool IsValidWaypoint(int index)
+{
+	if (index < 0 || index >= g_numWaypoints || index >= Const_MaxWaypoints)
+		return false;
+
+	return true;
+}
+
+const char* GetWorldModelName(const edict_t* entity)
+{
+	if (entity == nullptr || g_pGlobals == nullptr || g_pGlobals->pStringBase == nullptr)
+		return "";
+	const char* model = STRING(entity->v.model);
+	constexpr size_t prefixLength = sizeof("models/w_") - 1;
+	return cstrlen(model) >= prefixLength ? model + prefixLength : "";
+}
+
 int GetGameMode(void)
 {
 	return ebot_gamemod.GetInt();
@@ -894,7 +1059,7 @@ bool IsBreakable(edict_t* ent)
 		return false;
 
 	extern ConVar ebot_breakable_health_limit;
-	if ((FClassnameIs(ent, "func_breakable") || (FClassnameIs(ent, "func_pushable") && (ent->v.spawnflags & SF_PUSH_BREAKABLE)) || FClassnameIs(ent, "func_wall")) && ent->v.health < ebot_breakable_health_limit.GetFloat())
+	if ((FClassnameIs(ent, "func_breakable") || (FClassnameIs(ent, "func_pushable") && (ent->v.spawnflags & SF_PUSH_BREAKABLE)) || FClassnameIs(ent, "func_wall")) && ent->v.health <= ebot_breakable_health_limit.GetFloat())
 	{
 		if (ent->v.takedamage != DAMAGE_NO && ent->v.impulse <= 0 && !(ent->v.flags & FL_WORLDBRUSH) && !(ent->v.spawnflags & SF_BREAK_TRIGGER_ONLY))
 			return (ent->v.movetype == MOVETYPE_PUSH || ent->v.movetype == MOVETYPE_PUSHSTEP);
@@ -912,14 +1077,13 @@ int GetTeam(edict_t* ent)
 	int player_team = TEAM_COUNT;
 	if (!IsValidPlayer(ent))
 	{
-		int i;
 		player_team = 0;
-		for (i = 0; i < entityNum; i++)
+		for (int i = 0; i < entityNum; i++)
 		{
 			if (g_entityId[i] == -1)
 				continue;
 
-			if (ent == INDEXENT(g_entityId[i]))
+			if (ent == GetTrackedEntity(i))
 			{
 				player_team = g_entityTeam[i];
 				break;
@@ -929,7 +1093,9 @@ int GetTeam(edict_t* ent)
 		return player_team;
 	}
 
-	const int client = ENTINDEX(ent);
+	int client = ENTINDEX(ent);
+	if (client <= 0 || client > ARRAYSIZE_HLSDK(g_clients))
+		return TEAM_COUNT;
 	if (ebot_ignore_enemies.GetBool())
 		player_team = TEAM_COUNTER;
 	else if (GetGameMode() == MODE_ZP)
@@ -938,38 +1104,40 @@ int GetTeam(edict_t* ent)
 			player_team = TEAM_COUNTER;
 		else if (g_roundEnded)
 			player_team = TEAM_TERRORIST;
-		else
+		else if (ent->pvPrivateData != nullptr)
 			player_team = *((int*)ent->pvPrivateData + OFFSET_TEAM) - 1;
 	}
 	else if (GetGameMode() == MODE_DM)
 		player_team = client * client;
 	else if (GetGameMode() == MODE_NOTEAM)
 		player_team = 2;
-	else
+	else if (ent->pvPrivateData != nullptr)
 		player_team = *((int*)ent->pvPrivateData + OFFSET_TEAM) - 1;
 
-	g_clients[client].team = player_team;
+	g_clients[client - 1].team = player_team;
 
 	return player_team;
 }
 
-int SetEntityWaypoint(edict_t* ent, const int mode)
+int SetEntityWaypoint(edict_t* ent, int mode)
 {
-	const Vector origin = GetEntityOrigin(ent);
+	if (g_numWaypoints <= 0)
+		return -1;
+
+	Vector origin = GetEntityOrigin(ent);
 	if (origin == nullvec)
 		return -1;
 
-	const bool isPlayer = IsValidPlayer(ent);
+	bool isPlayer = IsValidPlayer(ent);
 	int i = -1;
 
 	if (isPlayer)
 		i = ENTINDEX(ent) - 1;
 	else
 	{
-		int j;
-		for (j = 0; j < entityNum; j++)
+		for (int j = 0; j < entityNum; j++)
 		{
-			if (g_entityId[j] == -1 || ent != INDEXENT(g_entityId[j]))
+			if (g_entityId[j] == -1 || ent != GetTrackedEntity(j))
 				continue;
 
 			i = j;
@@ -977,11 +1145,11 @@ int SetEntityWaypoint(edict_t* ent, const int mode)
 		}
 	}
 
-	if (i == -1)
+	if (i < 0 || (isPlayer && i >= ARRAYSIZE_HLSDK(g_clients)))
 		return -1;
 
 	bool needCheckNewWaypoint = false;
-	const float traceCheckTime = isPlayer ? g_clients[i].getWPTime : g_entityGetWpTime[i];
+	float traceCheckTime = isPlayer ? g_clients[i].getWPTime : g_entityGetWpTime[i];
 	if ((isPlayer && g_clients[i].wpIndex == -1) || (!isPlayer && g_entityWpIndex[i] == -1))
 		needCheckNewWaypoint = true;
 	else if ((!isPlayer && g_entityGetWpTime[i] == engine->GetTime()) ||
@@ -1008,16 +1176,18 @@ int SetEntityWaypoint(edict_t* ent, const int mode)
 		if (getWpOrigin != nullvec && wpIndex >= 0 && wpIndex < g_numWaypoints)
 		{
 			float distance = (getWpOrigin - origin).GetLengthSquared();
-			if (distance > squaredf(300.0f))
+			if (distance >= SquaredF(300.0f))
 				needCheckNewWaypoint = true;
-			else if (distance > squaredf(32.0f))
+			else if (distance >= SquaredF(32.0f))
 			{
-				distance = (g_waypoint->GetPath(wpIndex)->origin - origin).GetLengthSquared();
-				if (distance > squaredf(g_waypoint->GetPath(wpIndex)->radius + 32.0f))
+				Vector wpOrigin = g_waypoint->GetPath(wpIndex)->origin;
+				distance = (wpOrigin - origin).GetLengthSquared();
+
+				if (distance > SquaredF(g_waypoint->GetPath(wpIndex)->radius + 32.0f))
 					needCheckNewWaypoint = true;
 				else
 				{
-					if (traceCheckTime + 5.0f < engine->GetTime() || (traceCheckTime + 2.5f < engine->GetTime() && !g_waypoint->Reachable(ent, wpIndex)))
+					if (traceCheckTime + 5.0f <= engine->GetTime() || (traceCheckTime + 2.5f <= engine->GetTime() && !g_waypoint->Reachable(ent, wpIndex)))
 						needCheckNewWaypoint = true;
 				}
 			}
@@ -1070,13 +1240,12 @@ int GetEntityWaypoint(edict_t* ent)
 
 	if (!IsValidPlayer(ent))
 	{
-		int i;
-		for (i = 0; i < entityNum; i++)
+		for (int i = 0; i < entityNum; i++)
 		{
 			if (g_entityId[i] == -1)
 				continue;
 
-			if (ent != INDEXENT(g_entityId[i]))
+			if (ent != GetTrackedEntity(i))
 				continue;
 
 			if (g_entityWpIndex[i] >= 0 && g_entityWpIndex[i] < g_numWaypoints)
@@ -1088,8 +1257,10 @@ int GetEntityWaypoint(edict_t* ent)
 		return g_waypoint->FindNearest(GetEntityOrigin(ent), 999999.0f, -1, ent);
 	}
 
-	const int client = ENTINDEX(ent) - 1;
-	if (g_clients[client].getWPTime < engine->GetTime() + 1.5f || (g_clients[client].wpIndex == -1 && g_clients[client].wpIndex2 == -1))
+	int client = ENTINDEX(ent) - 1;
+	if (client < 0 || client >= ARRAYSIZE_HLSDK(g_clients))
+		return -1;
+	if (g_clients[client].getWPTime + 1.5f < engine->GetTime() || (g_clients[client].wpIndex == -1 && g_clients[client].wpIndex2 == -1))
 		SetEntityWaypoint(ent);
 
 	return g_clients[client].wpIndex;
@@ -1108,7 +1279,7 @@ bool IsZombieEntity(edict_t* ent)
 
 bool IsValidPlayer(edict_t* ent)
 {
-	if (FNullEnt(ent))
+	if (FNullEnt(ent) || ent->free)
 		return false;
 
 	if ((ent->v.flags & (FL_CLIENT | FL_FAKECLIENT)) || (cstrcmp(STRING(ent->v.classname), "player") == 0))
@@ -1125,7 +1296,7 @@ bool IsValidBot(edict_t* ent)
 	return false;
 }
 
-bool IsValidBot(const int index)
+bool IsValidBot(int index)
 {
 	if (g_botManager->GetIndex(index) != -1)
 		return true;
@@ -1136,11 +1307,11 @@ bool IsValidBot(const int index)
 // return true if server is dedicated server, false otherwise
 bool IsDedicatedServer(void)
 {
-	return IS_DEDICATED_SERVER(); // ask to engine for this
+	return (IS_DEDICATED_SERVER() > 0); // ask to engine for this
 }
 
 // this function tests if a file exists by attempting to open it
-bool TryFileOpen(char* fileName)
+bool TryFileOpen(const char* fileName)
 {
 	File fp;
 	// check if got valid handle
@@ -1153,37 +1324,39 @@ bool TryFileOpen(char* fileName)
 	return false;
 }
 
-void HudMessage(edict_t* ent, const bool toCenter, const Color& rgb, char* format, ...)
+void HudMessage(edict_t* ent, bool toCenter, const Color& rgb, char* format, ...)
 {
-	if (IsValidBot(ent) || !IsValidPlayer(ent))
+	if (!g_sendMessage || !IsValidPlayer(ent) || IsValidBot(ent))
 		return;
 
 	va_list ap;
 	char buffer[1024];
 
 	va_start(ap, format);
-	vsprintf(buffer, format, ap);
+	const int written = vsnprintf(buffer, sizeof(buffer), format, ap);
 	va_end(ap);
+	if (written < 0)
+		return;
 
 	MESSAGE_BEGIN(MSG_ONE, SVC_TEMPENTITY, nullptr, ent);
 	WRITE_BYTE(TE_TEXTMESSAGE);
 	WRITE_BYTE(1);
-	WRITE_SHORT(FixedSigned16(-1.0f, (1 << 13)));
-	WRITE_SHORT(FixedSigned16(toCenter ? -1.0f : 0.0f, (1 << 13)));
+	WRITE_SHORT(FixedSigned16(-1, 1 << 13));
+	WRITE_SHORT(FixedSigned16(toCenter ? -1.0f : 0.0f, 1 << 13));
 	WRITE_BYTE(2);
-	WRITE_BYTE(static_cast<int>(rgb.red));
-	WRITE_BYTE(static_cast<int>(rgb.green));
-	WRITE_BYTE(static_cast<int>(rgb.blue));
+	WRITE_BYTE(static_cast <int> (rgb.red));
+	WRITE_BYTE(static_cast <int> (rgb.green));
+	WRITE_BYTE(static_cast <int> (rgb.blue));
 	WRITE_BYTE(0);
-	WRITE_BYTE(crandomint(230, 255));
-	WRITE_BYTE(crandomint(230, 255));
-	WRITE_BYTE(crandomint(230, 255));
+	WRITE_BYTE(CRandomInt(230, 255));
+	WRITE_BYTE(CRandomInt(230, 255));
+	WRITE_BYTE(CRandomInt(230, 255));
 	WRITE_BYTE(200);
-	WRITE_SHORT(FixedUnsigned16(0.0078125f, (1 << 8)));
-	WRITE_SHORT(FixedUnsigned16(2.0f, (1 << 8)));
-	WRITE_SHORT(FixedUnsigned16(6.0f, (1 << 8)));
-	WRITE_SHORT(FixedUnsigned16(0.1f, (1 << 8)));
-	WRITE_STRING(const_cast<const char*>(&buffer[0]));
+	WRITE_SHORT(FixedUnsigned16(0.0078125, 1 << 8));
+	WRITE_SHORT(FixedUnsigned16(2, 1 << 8));
+	WRITE_SHORT(FixedUnsigned16(6, 1 << 8));
+	WRITE_SHORT(FixedUnsigned16(0.1f, 1 << 8));
+	WRITE_STRING(const_cast <const char*> (&buffer[0]));
 	MESSAGE_END();
 }
 
@@ -1191,39 +1364,59 @@ void ServerPrint(const char* format, ...)
 {
 	va_list ap;
 	char string[3072];
+
 	va_start(ap, format);
-	vsprintf(string, format, ap);
+	const int written = vsnprintf(string, sizeof(string), format, ap);
 	va_end(ap);
-	SERVER_PRINT(FormatBuffer("[%s] %s\n", PRODUCT_LOGTAG, string));
+	if (written < 0)
+		return;
+
+	char line[sizeof(string) + sizeof(PRODUCT_LOGTAG) + 4];
+	snprintf(line, sizeof(line), "[%s] %s\n", PRODUCT_LOGTAG, string);
+	SERVER_PRINT(line);
 }
 
 void ServerPrintNoTag(const char* format, ...)
 {
 	va_list ap;
 	char string[3072];
+
 	va_start(ap, format);
-	vsprintf(string, format, ap);
+	const int written = vsnprintf(string, sizeof(string) - 1, format, ap);
 	va_end(ap);
-	SERVER_PRINT(FormatBuffer("%s\n", string));
+	if (written < 0)
+		return;
+
+	cstrcat(string, "\n");
+	SERVER_PRINT(string);
 }
 
 void CenterPrint(const char* format, ...)
 {
 	va_list ap;
 	char string[2048];
+
 	va_start(ap, format);
-	vsprintf(string, format, ap);
+	const int written = vsnprintf(string, sizeof(string), format, ap);
 	va_end(ap);
+	if (written < 0)
+		return;
 
 	if (IsDedicatedServer())
 	{
-		ServerPrint(string);
+		ServerPrint("%s", string);
 		return;
 	}
 
-	MESSAGE_BEGIN(MSG_BROADCAST, g_netMsg->GetId(NETMSG_TEXTMSG));
+	const int messageId = g_netMsg->GetId(NETMSG_TEXTMSG);
+	if (!g_sendMessage || messageId <= 0)
+		return;
+
+	char text[191];
+	snprintf(text, sizeof(text), "%.189s\n", string);
+	MESSAGE_BEGIN(MSG_BROADCAST, messageId);
 	WRITE_BYTE(HUD_PRINTCENTER);
-	WRITE_STRING(FormatBuffer("%s\n", string));
+	WRITE_STRING(text);
 	MESSAGE_END();
 }
 
@@ -1231,20 +1424,28 @@ void ChartPrint(const char* format, ...)
 {
 	va_list ap;
 	char string[2048];
+
 	va_start(ap, format);
-	vsprintf(string, format, ap);
+	const int written = vsnprintf(string, sizeof(string), format, ap);
 	va_end(ap);
+	if (written < 0)
+		return;
 
 	if (IsDedicatedServer())
 	{
-		ServerPrint(string);
+		ServerPrint("%s", string);
 		return;
 	}
 
-	cstrcat(string, "\n");
-	MESSAGE_BEGIN(MSG_BROADCAST, g_netMsg->GetId(NETMSG_TEXTMSG));
+	const int messageId = g_netMsg->GetId(NETMSG_TEXTMSG);
+	if (!g_sendMessage || messageId <= 0)
+		return;
+
+	char text[191];
+	snprintf(text, sizeof(text), "%.189s\n", string);
+	MESSAGE_BEGIN(MSG_BROADCAST, messageId);
 	WRITE_BYTE(HUD_PRINTTALK);
-	WRITE_STRING(string);
+	WRITE_STRING(text);
 	MESSAGE_END();
 }
 
@@ -1255,26 +1456,30 @@ void ClientPrint(edict_t* ent, int dest, const char* format, ...)
 
 	va_list ap;
 	char string[2048];
-	va_start(ap, format);
-	vsprintf(string, format, ap);
-	va_end(ap);
 
+	va_start(ap, format);
+	const int written = vsnprintf(string, sizeof(string) - 1, format, ap);
+	va_end(ap);
+	if (written < 0)
+		return;
+
+	const bool tagged = dest == print_withtag;
 	if (FNullEnt(ent) || ent == g_hostEntity)
 	{
-		if (dest & 0x3ff)
-			ServerPrint(string);
+		if (tagged)
+			ServerPrint("%s", string);
 		else
-			ServerPrintNoTag(string);
+			ServerPrintNoTag("%s", string);
 
 		return;
 	}
 
 	cstrcat(string, "\n");
 
-	if (dest & 0x3ff)
-		(*g_engfuncs.pfnClientPrintf) (ent, static_cast<PRINT_TYPE>(dest &= ~0x3ff), FormatBuffer("[E-BOT] %s", string));
-	else
-		(*g_engfuncs.pfnClientPrintf) (ent, static_cast<PRINT_TYPE>(dest), string);
+	if (tagged)
+		(*g_engfuncs.pfnClientPrintf) (ent, print_console, FormatBuffer("[E-BOT] %s", string));
+	else if (dest >= print_console && dest <= print_chat)
+		(*g_engfuncs.pfnClientPrintf) (ent, static_cast <PRINT_TYPE> (dest), string);
 
 }
 
@@ -1296,30 +1501,39 @@ void ServerCommand(const char* format, ...)
 
 	// concatenate all the arguments in one string
 	va_start(ap, format);
-	vsprintf(string, format, ap);
+	const int written = vsnprintf(string, sizeof(string) - 1, format, ap);
 	va_end(ap);
+	if (written <= 0 || static_cast<size_t>(written) >= sizeof(string) - 1)
+		return;
 
-	SERVER_COMMAND(FormatBuffer("%s\n", string)); // execute command
+	string[written] = '\n';
+	string[written + 1] = '\0';
+	SERVER_COMMAND(string);
 }
 
-char* GetEntityName(edict_t* entity)
+const char* GetEntityName(edict_t* entity)
 {
 	static char entityName[256];
-	if (FNullEnt(entity))
-		cstrcpy(entityName, "NULL");
+	if (FNullEnt(entity) || entity->free)
+		return "NULL";
 	else if (IsValidPlayer(entity))
-		cstrncpy(entityName, STRING(entity->v.netname), sizeof(entityName));
+		snprintf(entityName, sizeof(entityName), "%s", STRING(entity->v.netname));
 	else
-		cstrncpy(entityName, STRING(entity->v.classname), sizeof(entityName));
-	return entityName;
+		snprintf(entityName, sizeof(entityName), "%s", STRING(entity->v.classname));
+	return &entityName[0];
 }
 
 // this function gets the map name and store it in the map_name global string variable.
-char* GetMapName(void)
+const char* GetMapName(void)
 {
 	static char mapName[256];
-	cstrncpy(mapName, STRING(g_pGlobals->mapname), sizeof(mapName));
-	return mapName; // and return a pointer to it
+	if (g_pGlobals == nullptr || g_pGlobals->pStringBase == nullptr || g_pGlobals->mapname == 0)
+		return "";
+	const int length = snprintf(mapName, sizeof(mapName), "%s", STRING(g_pGlobals->mapname));
+	if (length < 0 || static_cast<size_t>(length) >= sizeof(mapName))
+		return "";
+
+	return &mapName[0]; // and return a pointer to it
 }
 
 bool OpenConfig(const char* fileName, char* errorIfNotExists, File* outFile)
@@ -1328,6 +1542,7 @@ bool OpenConfig(const char* fileName, char* errorIfNotExists, File* outFile)
 		outFile->Close();
 
 	outFile->Open(FormatBuffer("%s/addons/ebot/%s", GetModName(), fileName), "rt");
+
 	if (!outFile->IsValid())
 	{
 		AddLogEntry(LOG_ERROR, errorIfNotExists);
@@ -1335,11 +1550,6 @@ bool OpenConfig(const char* fileName, char* errorIfNotExists, File* outFile)
 	}
 
 	return true;
-}
-
-char* GetWaypointDir(void)
-{
-	return FormatBuffer("%s/addons/ebot/waypoints/", GetModName());
 }
 
 // this function tells the engine that a new server command is being declared, in addition
@@ -1375,27 +1585,44 @@ void CheckWelcomeMessage(void)
 
 void DetectCSVersion(void)
 {
-	const char* infoBuffer = "Game Registered: %s (0x%d)";
+	uint8_t* detection = nullptr;
+	const char* const infoBuffer = "Game Registered: %s (0x%d)";
 
 	// switch version returned by dll loader
 	switch (g_gameVersion)
 	{
-	case CSVER_CSTRIKE:
-	{
-		ServerPrint(infoBuffer, "CS 1.6 (Steam)", sizeof(Bot));
-		g_gameVersion = CSVER_CSTRIKE; // just to be sure
+		// counter-strike 1.x, WON ofcourse
+	case CSVER_VERYOLD:
+		ServerPrint(infoBuffer, "CS 1.x (WON)", sizeof(Bot));
 		break;
-	}
+
+		// counter-strike 1.6 or higher (plus detects for non-steam versions of 1.5)
+	case CSVER_CSTRIKE:
+		detection = (*g_engfuncs.pfnLoadFileForMe) ("events/galil.sc", nullptr);
+
+		if (detection != nullptr)
+		{
+			ServerPrint(infoBuffer, "CS 1.6 (Steam)", sizeof(Bot));
+			g_gameVersion = CSVER_CSTRIKE; // just to be sure
+		}
+		else if (detection == nullptr)
+		{
+			ServerPrint(infoBuffer, "CS 1.5 (WON)", sizeof(Bot));
+			g_gameVersion = CSVER_VERYOLD; // reset it to WON
+		}
+
+		// if we have loaded the file free it
+		if (detection != nullptr)
+			(*g_engfuncs.pfnFreeFile) (detection);
+		break;
+
+		// counter-strike cz
 	case CSVER_CZERO:
-	{
 		ServerPrint(infoBuffer, "CS CZ (Steam)", sizeof(Bot));
 		break;
-	}
 	case HALFLIFE:
-	{
 		ServerPrint(infoBuffer, "Half-Life", sizeof(Bot));
 		break;
-	}
 	}
 
 	engine->GetGameConVarsPointers(); // !!! TODO !!!
@@ -1411,67 +1638,67 @@ void PlaySound(edict_t* ent, const char* name)
 }
 
 // this function logs a message to the message log file root directory.
-void AddLogEntry(const int logLevel, const char* format, ...)
+void AddLogEntry(int logLevel, const char* format, ...)
 {
 	va_list ap;
 	char buffer[512] = { 0, }, levelString[32] = { 0, }, logLine[1024] = { 0, };
 
 	va_start(ap, format);
-	vsprintf(buffer, format, ap);
+	const int written = vsnprintf(buffer, sizeof(buffer), format, ap);
 	va_end(ap);
+	if (written < 0)
+		return;
 
 	switch (logLevel)
 	{
 	case LOG_DEFAULT:
-	{
 		cstrcpy(levelString, "Log: ");
 		break;
-	}
+
 	case LOG_WARNING:
-	{
 		cstrcpy(levelString, "Warning: ");
 		break;
-	}
+
 	case LOG_ERROR:
-	{
 		cstrcpy(levelString, "Error: ");
 		break;
-	}
+
 	case LOG_FATAL:
-	{
 		cstrcpy(levelString, "Critical: ");
 		break;
 	}
-	}
 
-	sprintf(logLine, "%s%s", levelString, buffer);
+	snprintf(logLine, sizeof(logLine), "%s%s", levelString, buffer);
 	MOD_AddLogEntry(-1, logLine);
 }
 
-void MOD_AddLogEntry(const int mod, char* format)
+void MOD_AddLogEntry(int mod, char* format)
 {
-	char modName[32], logLine[1024] = { 0, }, buildVersionName[64];
-	uint16_t mod_bV16[4];
-
-	if (mod == -1)
-	{
-		sprintf(modName, "E-BOT");
-		int buildVersion[4] = { PRODUCT_VERSION_DWORD };
-		int i;
-		for (i = 0; i < 4; i++)
-			mod_bV16[i] = static_cast<uint16_t>(buildVersion[i]);
-	}
+	const char* modName = "E-BOT";
+	char buildVersionName[64];
+	const unsigned int mod_bV16[4] = { PRODUCT_VERSION_DWORD };
 
 	ServerPrintNoTag("[%s Log] %s", modName, format);
 
-	sprintf(buildVersionName, "%s_build_%u_%u_%u_%u.txt", modName,
+	snprintf(buildVersionName, sizeof(buildVersionName), "%s_build_%u_%u_%u_%u.txt", modName,
 		mod_bV16[0], mod_bV16[1], mod_bV16[2], mod_bV16[3]);
 
-	// if logs folder deleted, it will result a crash... so create it again before writing logs...
-	CreatePath(FormatBuffer("%s/addons/ebot/logs", GetModName()));
+	const char* modDir = GetModName();
+	if (IsNullString(modDir))
+		return;
+	char directory[MAX_PATH], logPath[MAX_PATH];
+	const int dirLength = snprintf(directory, sizeof(directory), "%s/addons/ebot/logs", modDir);
+	if (dirLength < 0 || static_cast<size_t>(dirLength) >= sizeof(directory))
+		return;
+	const int pathLength = snprintf(logPath, sizeof(logPath), "%s/%s", directory, buildVersionName);
+	if (pathLength < 0 || static_cast<size_t>(pathLength) >= sizeof(logPath))
+		return;
+	CreatePath(directory);
 
-	File checkLogFP(FormatBuffer("%s/addons/ebot/logs/%s", GetModName(), buildVersionName), "rb");
-	File fp(FormatBuffer("%s/addons/ebot/logs/%s", GetModName(), buildVersionName), "at");
+	File checkLogFP(logPath, "rb");
+	File fp(logPath, "at");
+	if (!fp.IsValid())
+		return;
 
 	if (!checkLogFP.IsValid())
 	{
@@ -1483,17 +1710,15 @@ void MOD_AddLogEntry(const int mod, char* format)
 
 	checkLogFP.Close();
 
-	if (!fp.IsValid())
-		return;
-
-	time_t tickTime = time(&tickTime);
-	tm* time = localtime(&tickTime);
-
-	sprintf(logLine, "[%02d:%02d:%02d] %s", time->tm_hour, time->tm_min, time->tm_sec, format);
-	fp.Print("%s\n", logLine);
+	const time_t tickTime = time(nullptr);
+	const tm* timestamp = localtime(&tickTime);
+	if (timestamp != nullptr)
+		fp.Print("[%02d:%02d:%02d] %s\n", timestamp->tm_hour, timestamp->tm_min, timestamp->tm_sec, format);
+	else
+		fp.Print("%s\n", format);
 
 	if (mod != -1)
-		fp.Print("E-BOT Build: %d \n", PRODUCT_VERSION);
+		fp.Print("E-BOT Build: %s \n", PRODUCT_VERSION);
 
 	fp.Print("----------------------------- \n");
 	fp.Close();
@@ -1502,11 +1727,11 @@ void MOD_AddLogEntry(const int mod, char* format)
 // this function finds nearest to to, player with set of parameters, like his
 // team, live status, search distance etc. if needBot is true, then pvHolder, will
 // be filled with bot pointer, else with edict pointer(!).
-bool FindNearestPlayer(void** pvHolder, edict_t* to, const float searchDistance, const bool sameTeam, const bool needBot, const bool isAlive, const bool needDrawn)
+bool FindNearestPlayer(void** pvHolder, edict_t* to, float searchDistance, bool sameTeam, bool needBot, bool isAlive, bool needDrawn)
 {
 	edict_t* ent = nullptr, * survive = nullptr; // pointer to temporaly & survive entity
 	float nearestPlayer = FLT_MAX; // nearest player
-	float distance;
+
 	const Vector toOrigin = GetEntityOrigin(to);
 
 	while (!FNullEnt(ent = FIND_ENTITY_IN_SPHERE(ent, toOrigin, searchDistance)))
@@ -1517,7 +1742,8 @@ bool FindNearestPlayer(void** pvHolder, edict_t* to, const float searchDistance,
 		if ((sameTeam && GetTeam(ent) != GetTeam(to)) || (isAlive && !IsAlive(ent)) || (needBot && !IsValidBot(ent)) || (needDrawn && (ent->v.effects & EF_NODRAW)))
 			continue; // filter players with parameters
 
-		distance = (GetEntityOrigin(ent) - toOrigin).GetLengthSquared();
+		float distance = (GetEntityOrigin(ent) - toOrigin).GetLengthSquared();
+
 		if (distance < nearestPlayer)
 		{
 			nearestPlayer = distance;
@@ -1530,15 +1756,106 @@ bool FindNearestPlayer(void** pvHolder, edict_t* to, const float searchDistance,
 
 	// fill the holder
 	if (needBot)
-		*pvHolder = reinterpret_cast<void*>(g_botManager->GetBot(survive));
+		*pvHolder = reinterpret_cast <void*> (g_botManager->GetBot(survive));
 	else
-		*pvHolder = reinterpret_cast<void*>(survive);
+		*pvHolder = reinterpret_cast <void*> (survive);
 
 	return true;
 }
 
+// this function called by the sound hooking code (in emit_sound) enters the played sound into
+// the array associated with the entity
+void SoundAttachToThreat(edict_t* ent, const char* sample, float volume)
+{
+	if (FNullEnt(ent) || IsNullString(sample))
+		return; // reliability check
+
+	Vector origin = GetEntityOrigin(ent);
+	int index = ENTINDEX(ent) - 1;
+
+	if (index < 0 || index >= engine->GetMaxClients())
+	{
+		float nearestDistance = FLT_MAX;
+
+		// loop through all players
+		for (const auto& client : g_clients)
+		{
+			if (client.index < 0)
+				continue;
+
+			if (FNullEnt(client.ent))
+				continue;
+
+			if (!(client.flags & CFLAG_USED) || !(client.flags & CFLAG_ALIVE))
+				continue;
+
+			const float distance = (client.origin - origin).GetLengthSquared();
+
+			// now find nearest player
+			if (distance < nearestDistance)
+			{
+				index = client.index;
+				nearestDistance = distance;
+			}
+		}
+	}
+
+	if (index < 0 || index >= engine->GetMaxClients())
+		return;
+
+	if (cstrncmp("player/bhit_flesh", sample, 17) == 0 || cstrncmp("player/headshot", sample, 15) == 0)
+	{
+		// hit/fall sound?
+		g_clients[index].hearingDistance = 768.0f * volume;
+		g_clients[index].timeSoundLasting = engine->GetTime() + 0.5f;
+		g_clients[index].soundPosition = origin;
+	}
+	else if (cstrncmp("items/gunpickup", sample, 15) == 0)
+	{
+		// weapon pickup?
+		g_clients[index].hearingDistance = 768.0f * volume;
+		g_clients[index].timeSoundLasting = engine->GetTime() + 0.5f;
+		g_clients[index].soundPosition = origin;
+	}
+	else if (cstrncmp("weapons/zoom", sample, 12) == 0)
+	{
+		// sniper zooming?
+		g_clients[index].hearingDistance = 512.0f * volume;
+		g_clients[index].timeSoundLasting = engine->GetTime() + 0.1f;
+		g_clients[index].soundPosition = origin;
+	}
+	else if (cstrncmp("items/9mmclip", sample, 13) == 0)
+	{
+		// ammo pickup?
+		g_clients[index].hearingDistance = 512.0f * volume;
+		g_clients[index].timeSoundLasting = engine->GetTime() + 0.1f;
+		g_clients[index].soundPosition = origin;
+	}
+	else if (cstrncmp("hostage/hos", sample, 11) == 0)
+	{
+		// CT used hostage?
+		g_clients[index].hearingDistance = 1024.0f * volume;
+		g_clients[index].timeSoundLasting = engine->GetTime() + 5.0f;
+		g_clients[index].soundPosition = origin;
+	}
+	else if (cstrncmp("debris/bustmetal", sample, 16) == 0 || cstrncmp("debris/bustglass", sample, 16) == 0)
+	{
+		// broke something?
+		g_clients[index].hearingDistance = 1024.0f * volume;
+		g_clients[index].timeSoundLasting = engine->GetTime() + 2.0f;
+		g_clients[index].soundPosition = origin;
+	}
+	else if (cstrncmp("doors/doormove", sample, 14) == 0)
+	{
+		// someone opened a door
+		g_clients[index].hearingDistance = 1024.0f * volume;
+		g_clients[index].timeSoundLasting = engine->GetTime() + 3.0f;
+		g_clients[index].soundPosition = origin;
+	}
+}
+
 // this function returning weapon id from the weapon alias and vice versa.
-int GetWeaponReturn(const bool needString, const char* weaponAlias, const int weaponID)
+int GetWeaponReturn(bool needString, const char* weaponAlias, int weaponID)
 {
 	// structure definition for weapon tab
 	struct WeaponTab_t
@@ -1583,13 +1900,10 @@ int GetWeaponReturn(const bool needString, const char* weaponAlias, const int we
 	   {WEAPON_SHIELDGUN, "shield"}, // Tactical Shield
 	};
 
-	int i;
-	const int max = ARRAYSIZE_HLSDK(weaponTab);
-
 	// if we need to return the string, find by weapon id
 	if (needString && weaponID != -1)
 	{
-		for (i = 0; i < max; i++)
+		for (int i = 0; i < ARRAYSIZE_HLSDK(weaponTab); i++)
 		{
 			if (weaponTab[i].weaponID == weaponID) // is weapon id found?
 				return MAKE_STRING(weaponTab[i].alias);
@@ -1598,7 +1912,7 @@ int GetWeaponReturn(const bool needString, const char* weaponAlias, const int we
 	}
 
 	// else search weapon by name and return weapon id
-	for (i = 0; i < max; i++)
+	for (int i = 0; i < ARRAYSIZE_HLSDK(weaponTab); i++)
 	{
 		if (cstrncmp(weaponTab[i].alias, weaponAlias, cstrlen(weaponTab[i].alias)) == 0)
 			return weaponTab[i].weaponID;
@@ -1610,8 +1924,10 @@ int GetWeaponReturn(const bool needString, const char* weaponAlias, const int we
 // return priority of player (0 = max pri)
 unsigned int GetPlayerPriority(edict_t* player)
 {
+	const unsigned int lowestPriority = 0xFFFFFFFF;
+
 	if (FNullEnt(player))
-		return 0xFFFFFFFF;
+		return lowestPriority;
 
 	// human players have highest priority
 	auto bot = g_botManager->GetBot(player);
@@ -1637,413 +1953,432 @@ unsigned int GetPlayerPriority(edict_t* player)
 	return 1;
 }
 
-ChatterMessage GetEqualChatter(const int message)
+inline float NormalizeAnglePositive(float angle)
 {
-	switch (message)
-	{
-	case Radio_Affirmative:
-		return ChatterMessage::Yes;
-	case Radio_Negative:
-		return ChatterMessage::No;
-	case Radio_EnemySpotted:
-	case Radio_NeedBackup:
-	case Radio_TakingFire:
-		return ChatterMessage::SeeksEnemy;
-	case Radio_EnemyDown:
-		return ChatterMessage::EnemyDown;
-	case Radio_CoverMe:
-		return ChatterMessage::CoverMe;
-	case Radio_SectorClear:
-		return ChatterMessage::Clear;
-	case Radio_InPosition:
-		return ChatterMessage::Camp;
-	case Radio_ReportingIn:
-		return ChatterMessage::ReportingIn;
-	case Radio_ReportTeam:
-		return ChatterMessage::ReportTeam;
-	}
+	while (angle < 0.0f)
+		angle += 360.0f;
 
-	return ChatterMessage::Nothing;
+	while (angle >= 360.0f)
+		angle -= 360.0f;
+
+	return angle;
 }
 
-char* GetVoice(const ChatterMessage message)
+ChatterMessage GetEqualChatter(int message)
 {
-	switch (message)
-	{
-	case ChatterMessage::Yes:
-	{
-		const int rV = crandomint(1, 17);
-		switch (rV)
-		{
-		case 1:
-			return "affirmative";
-		case 2:
-			return "alright";
-		case 3:
-			return "alright_lets_do_this";
-		case 4:
-			return "alright2";
-		case 5:
-			return "ok";
-		case 6:
-			return "ok_sir_lets_go";
-		case 7:
-			return "ok_cmdr_lets_go";
-		case 8:
-			return "ok2";
-		case 9:
-			return "roger";
-		case 10:
-			return "roger_that";
-		case 11:
-			return "yea_ok";
-		case 12:
-			return "you_heard_the_man_lets_go";
-		case 13:
-			return "hang_on_im_coming";
-		case 14:
-			return "im_coming";
-		case 15:
-			return "sounds_like_a_plan";
-		case 16:
-			return "be_right_there";
-		case 17:
-			return "good_idea";
-		}
-		break;
-	}
-	case ChatterMessage::No:
-	{
-		const int rV = crandomint(1, 13);
-		switch (rV)
-		{
-		case 1:
-			return "ahh_negative";
-		case 2:
-			return "negative";
-		case 3:
-			return "negative2";
-		case 4:
-			return "no";
-		case 5:
-			return "no_sir";
-		case 6:
-			return "no_thanks";
-		case 7:
-			return "no2";
-		case 8:
-			return "naa";
-		case 9:
-			return "nnno_sir";
-		case 10:
-			return "hes_broken";
-		case 11:
-			return "i_dont_think_so";
-		case 12:
-			return "noo";
-		case 13:
-			return "do_not_mess_with_me";
-		}
-		break;
-	}
-	case ChatterMessage::SeeksEnemy:
-	{
-		const int rV = crandomint(1, 19);
-		switch (rV)
-		{
-		case 1:
-			return "help";
-		case 2:
-			return "need_help";
-		case 3:
-			return "need_help2";
-		case 4:
-			return "taking_fire_need_assistance2";
-		case 5:
-			return "engaging_enemies";
-		case 6:
-			return "attacking";
-		case 7:
-			return "attacking_enemies";
-		case 8:
-			return "a_bunch_of_them";
-		case 9:
-			return "im_pinned_down";
-		case 10:
-			return "im_in_trouble";
-		case 11:
-			return "in_combat";
-		case 12:
-			return "in_combat2";
-		case 13:
-			return "target_acquired";
-		case 14:
-			return "target_spotted";
-		case 15:
-			return "i_see_our_target";
-		case 16:
-			return "i_could_use_some_help";
-		case 17:
-			return "i_could_use_some_help_over_here";
-		case 18:
-			return "returning_fire";
-		case 19:
-			return "they_got_me_pinned_down_here";
-		}
-		break;
-	}
-	case ChatterMessage::Clear:
-	{
-		const int rV = crandomint(1, 24);
-		switch (rV)
-		{
-		case 1:
-			return "clear";
-		case 2:
-			return "clear2";
-		case 3:
-			return "clear3";
-		case 4:
-			return "clear4";
-		case 5:
-			return "where_are_you_hiding";
-		case 6:
-		{
-			for (const auto& otherBot : g_botManager->m_bots)
-			{
-				if (otherBot != nullptr)
-					otherBot->m_radioOrder = Radio_ReportTeam;
-			}
-			return "where_could_they_be";
-		}
-		case 7:
-		{
-			for (const auto& otherBot : g_botManager->m_bots)
-			{
-				if (otherBot != nullptr)
-					otherBot->m_radioOrder = Radio_ReportTeam;
-			}
-			return "where_is_it";
-		}
-		case 8:
-			return "area_clear";
-		case 9:
-			return "area_secure";
-		case 10:
-		{
-			for (const auto& otherBot : g_botManager->m_bots)
-			{
-				if (otherBot != nullptr)
-					otherBot->m_radioOrder = Radio_ReportTeam;
-			}
-			return "anyone_see_anything";
-		}
-		case 11:
-			return "all_clear_here";
-		case 12:
-			return "all_quiet";
-		case 13:
-			return "nothing";
-		case 14:
-			return "nothing_happening_over_here";
-		case 15:
-			return "nothing_here";
-		case 16:
-			return "nothing_moving_over_here";
-		case 17:
-		{
-			for (const auto& otherBot : g_botManager->m_bots)
-			{
-				if (otherBot != nullptr)
-					otherBot->m_radioOrder = Radio_ReportTeam;
-			}
-			return "anyone_see_them";
-		}
-		case 18:
-		{
-			for (const auto& otherBot : g_botManager->m_bots)
-			{
-				if (otherBot != nullptr)
-					otherBot->m_radioOrder = Radio_ReportTeam;
-			}
-			return "report_in_team";
-		}
-		case 19:
-			return "they_will_not_escape";
-		case 20:
-			return "they_wont_get_away";
-		case 21:
-			return "they_wont_get_away2";
-		case 22:
-			return "come_out_and_fight_like_a_man";
-		case 23:
-			return "come_out_wherever_you_are";
-		case 24:
-			return "come_to_papa";
-		}
-		break;
-	}
-	case ChatterMessage::CoverMe:
-	{
-		const int rV = crandomint(1, 2);
-		switch (rV)
-		{
-		case 1:
-			return "cover_me";
-		case 2:
-			return "cover_me2";
-		}
-		break;
-	}
-	case ChatterMessage::Happy:
-	{
-		const int rV = crandomint(1, 21);
-		switch (rV)
-		{
-		case 1:
-			return "yea_baby";
-		case 2:
-			return "whos_the_man";
-		case 3:
-			return "who_wants_some_more";
-		case 4:
-			return "yikes";
-		case 5:
-			return "yesss";
-		case 6:
-			return "yesss2";
-		case 7:
-			return "whoo";
-		case 8:
-			return "i_am_dangerous";
-		case 9:
-			return "i_am_on_fire";
-		case 10:
-			return "whoo2";
-		case 11:
-			return "i_got_more_where_that_came_from";
-		case 12:
-			return "i_wasnt_worried_for_a_minute";
-		case 13:
-			return "its_a_party";
-		case 14:
-			return "thats_the_way_this_is_done";
-		case 15:
-			return "they_never_knew_what_hit_them";
-		case 16:
-			return "well_done";
-		case 17:
-			return "and_thats_how_its_done";
-		case 18:
-			return "good_idea_team";
-		case 19:
-			return "good_one";
-		case 20:
-			return "good_one2";
-		case 21:
-			return "great";
-		}
-		break;
-	}
-	case ChatterMessage::Camp:
-	{
-		const int rV = crandomint(1, 4);
-		switch (rV)
-		{
-		case 1:
-			return "im_going_to_camp";
-		case 2:
-			return "im_going_to_wait_here";
-		case 3:
-			return "weve_got_the_situation";
-		case 4:
-			return "lets_wait_here";
-		}
-		break;
-	}
-	case ChatterMessage::EnemyDown:
-	{
-		const int rV = crandomint(1, 19);
-		switch (rV)
-		{
-		case 1:
-			return "took_him_down";
-		case 2:
-			return "took_him_out";
-		case 3:
-			return "took_him_out2";
-		case 4:
-			return "enemy_down";
-		case 5:
-			return "enemy_down2";
-		case 6:
-			return "got_him";
-		case 7:
-			return "hes_done";
-		case 8:
-			return "hes_dead";
-		case 9:
-			return "hes_down";
-		case 10:
-			return "i_got_more_where_that_came_from";
-		case 11:
-			return "i_wasnt_worried_for_a_minute";
-		case 12:
-			return "killed_him";
-		case 13:
-			return "neutralized";
-		case 14:
-			return "owned";
-		case 15:
-			return "tag_them_and_bag_them";
-		case 16:
-			return "thats_the_way_this_is_done";
-		case 17:
-			return "and_thats_how_its_done";
-		case 18:
-			return "do_not_mess_with_me";
-		case 19:
-			return "dropped_him";
-		}
-		break;
-	}
-	case ChatterMessage::ReportingIn:
-		return "reporting_in";
-	case ChatterMessage::FallBack:
-	{
-		const int rV = crandomint(1, 4);
-		switch (rV)
-		{
-		case 1:
-			return "im_gonna_hang_back";
-		case 2:
-			return "thats_not_good";
-		case 3:
-			return "aw_hell";
-		case 4:
-			return "aww_man";
-		}
-		break;
-	}
-	case ChatterMessage::ReportTeam:
-	{
-		const int rV = crandomint(1, 5);
-		switch (rV)
-		{
-		case 1:
-			return "report_in_team";
-		case 2:
-			return "where_could_they_be";
-		case 3:
-			return "anyone_see_them";
-		case 4:
-			return "anyone_see_anything";
-		case 5:
-			return "where_is_it";
-		}
-		break;
-	}
-	}
+	ChatterMessage mine = ChatterMessage::Nothing;
 
-	return nullptr;
+	if (message == Radio_Affirmative)
+		mine = ChatterMessage::Yes;
+	else if (message == Radio_Negative)
+		mine = ChatterMessage::No;
+	else if (message == Radio_EnemySpotted)
+		mine = ChatterMessage::SeeksEnemy;
+	else if (message == Radio_NeedBackup)
+		mine = ChatterMessage::SeeksEnemy;
+	else if (message == Radio_TakingFire)
+		mine = ChatterMessage::SeeksEnemy;
+	else if (message == Radio_CoverMe)
+		mine = ChatterMessage::CoverMe;
+	else if (message == Radio_SectorClear)
+		mine = ChatterMessage::Clear;
+
+	return mine;
+}
+
+void GetVoiceAndDur(ChatterMessage message, char** voice, float* dur)
+{
+	if (message == ChatterMessage::Yes)
+	{
+		int rV = CRandomInt(1, 12);
+		if (rV == 1)
+		{
+			*voice = "affirmative";
+			*dur = 0.0f;
+		}
+		else if (rV == 2)
+		{
+			*voice = "alright";
+			*dur = 0.0f;
+		}
+		else if (rV == 3)
+		{
+			*voice = "alright_lets_do_this";
+			*dur = 1.0f;
+		}
+		else if (rV == 4)
+		{
+			*voice = "alright2";
+			*dur = 0.0f;
+		}
+		else if (rV == 5)
+		{
+			*voice = "ok";
+			*dur = 0.0f;
+		}
+		else if (rV == 6)
+		{
+			*voice = "ok_sir_lets_go";
+			*dur = 1.0f;
+		}
+		else if (rV == 7)
+		{
+			*voice = "ok_cmdr_lets_go";
+			*dur = 1.0f;
+		}
+		else if (rV == 8)
+		{
+			*voice = "ok2";
+			*dur = 0.0f;
+		}
+		else if (rV == 9)
+		{
+			*voice = "roger";
+			*dur = 0.0f;
+		}
+		else if (rV == 10)
+		{
+			*voice = "roger_that";
+			*dur = 0.0f;
+		}
+		else if (rV == 11)
+		{
+			*voice = "yea_ok";
+			*dur = 0.0f;
+		}
+		else
+		{
+			*voice = "you_heard_the_man_lets_go";
+			*dur = 1.0f;
+		}
+	}
+	else if (message == ChatterMessage::No)
+	{
+		int rV = CRandomInt(1, 13);
+		if (rV == 1)
+		{
+			*voice = "ahh_negative";
+			*dur = 1.0f;
+		}
+		else if (rV == 2)
+		{
+			*voice = "negative";
+			*dur = 0.0f;
+		}
+		else if (rV == 3)
+		{
+			*voice = "negative2";
+			*dur = 1.0f;
+		}
+		else if (rV == 4)
+		{
+			*voice = "no";
+			*dur = 0.0f;
+		}
+		else if (rV == 5)
+		{
+			*voice = "ok";
+			*dur = 0.0f;
+		}
+		else if (rV == 6)
+		{
+			*voice = "no_sir";
+			*dur = 0.0f;
+		}
+		else if (rV == 7)
+		{
+			*voice = "no_thanks";
+			*dur = 0.0f;
+		}
+		else if (rV == 8)
+		{
+			*voice = "no2";
+			*dur = 0.0f;
+		}
+		else if (rV == 9)
+		{
+			*voice = "naa";
+			*dur = 0.0f;
+		}
+		else if (rV == 10)
+		{
+			*voice = "nnno_sir";
+			*dur = 0.1f;
+		}
+		else if (rV == 11)
+		{
+			*voice = "hes_broken";
+			*dur = 0.1f;
+		}
+		else if (rV == 12)
+		{
+			*voice = "i_dont_think_so";
+			*dur = 0.0f;
+		}
+		else
+		{
+			*voice = "noo";
+			*dur = 0.0f;
+		}
+	}
+	else if (message == ChatterMessage::SeeksEnemy)
+	{
+		int rV = CRandomInt(1, 15);
+		if (rV == 1)
+		{
+			*voice = "help";
+			*dur = 0.0f;
+		}
+		else if (rV == 2)
+		{
+			*voice = "need_help";
+			*dur = 0.0f;
+		}
+		else if (rV == 3)
+		{
+			*voice = "need_help2";
+			*dur = 0.0f;
+		}
+		else if (rV == 4)
+		{
+			*voice = "taking_fire_need_assistance2";
+			*dur = 1.0f;
+		}
+		else if (rV == 5)
+		{
+			*voice = "engaging_enemies";
+			*dur = 0.8f;
+		}
+		else if (rV == 6)
+		{
+			*voice = "attacking";
+			*dur = 0.0f;
+		}
+		else if (rV == 7)
+		{
+			*voice = "attacking_enemies";
+			*dur = 1.0f;
+		}
+		else if (rV == 8)
+		{
+			*voice = "a_bunch_of_them";
+			*dur = 0.0f;
+		}
+		else if (rV == 9)
+		{
+			*voice = "im_pinned_down";
+			*dur = 0.25f;
+		}
+		else if (rV == 10)
+		{
+			*voice = "im_in_trouble";
+			*dur = 1.0f;
+		}
+		else if (rV == 11)
+		{
+			*voice = "in_combat";
+			*dur = 0.0f;
+		}
+		else if (rV == 12)
+		{
+			*voice = "in_combat2";
+			*dur = 0.0f;
+		}
+		else if (rV == 13)
+		{
+			*voice = "target_acquired";
+			*dur = 0.0f;
+		}
+		else if (rV == 14)
+		{
+			*voice = "target_spotted";
+			*dur = 0.0f;
+		}
+		else
+		{
+			*voice = "i_see_our_target";
+			*dur = 1.0f;
+		}
+	}
+	else if (message == ChatterMessage::Clear)
+	{
+		int rV = CRandomInt(1, 17);
+		if (rV == 1)
+		{
+			*voice = "clear";
+			*dur = 0.0f;
+		}
+		else if (rV == 2)
+		{
+			*voice = "clear2";
+			*dur = 0.0f;
+		}
+		else if (rV == 3)
+		{
+			*voice = "clear3";
+			*dur = 0.0f;
+		}
+		else if (rV == 4)
+		{
+			*voice = "clear4";
+			*dur = 1.0f;
+		}
+		else if (rV == 5)
+		{
+			*voice = "where_are_you_hiding";
+			*dur = 2.0f;
+		}
+		else if (rV == 6)
+		{
+			*voice = "where_could_they_be";
+			*dur = 0.0f;
+			
+			for (const auto& otherBot : g_botManager->m_bots)
+			{
+				if (otherBot != nullptr)
+					otherBot->m_radioOrder = Radio_ReportTeam;
+			}
+		}
+		else if (rV == 7)
+		{
+			*voice = "where_is_it";
+			*dur = 0.4f;
+
+			for (const auto& otherBot : g_botManager->m_bots)
+			{
+				if (otherBot != nullptr)
+					otherBot->m_radioOrder = Radio_ReportTeam;
+			}
+		}
+		else if (rV == 8)
+		{
+			*voice = "area_clear";
+			*dur = 0.0f;
+		}
+		else if (rV == 9)
+		{
+			*voice = "area_secure";
+			*dur = 0.0f;
+		}
+		else if (rV == 10)
+		{
+			*voice = "anyone_see_anything";
+			*dur = 1.0f;
+			
+			for (const auto& otherBot : g_botManager->m_bots)
+			{
+				if (otherBot != nullptr)
+					otherBot->m_radioOrder = Radio_ReportTeam;
+			}
+		}
+		else if (rV == 11)
+		{
+			*voice = "all_clear_here";
+			*dur = 1.0f;
+		}
+		else if (rV == 12)
+		{
+			*voice = "all_quiet";
+			*dur = 1.0f;
+		}
+		else if (rV == 13)
+		{
+			*voice = "nothing";
+			*dur = 0.7f;
+		}
+		else if (rV == 14)
+		{
+			*voice = "nothing_happening_over_here";
+			*dur = 1.0f;
+		}
+		else if (rV == 15)
+		{
+			*voice = "nothing_here";
+			*dur = 0.0f;
+		}
+		else if (rV == 16)
+		{
+			*voice = "nothing_moving_over_here";
+			*dur = 1.0f;
+		}
+		else
+		{
+			*voice = "anyone_see_them";
+			*dur = 0.0f;
+
+			for (const auto& otherBot : g_botManager->m_bots)
+			{
+				if (otherBot != nullptr)
+					otherBot->m_radioOrder = Radio_ReportTeam;
+			}
+		}
+	}
+	else if (message == ChatterMessage::CoverMe)
+	{
+		int rV = CRandomInt(1, 2);
+		if (rV == 1)
+		{
+			*voice = "cover_me";
+			*dur = 0.0f;
+		}
+		else
+		{
+			*voice = "cover_me2";
+			*dur = 0.0f;
+		}
+	}
+	else if (message == ChatterMessage::Happy)
+	{
+		int rV = CRandomInt(1, 10);
+		if (rV == 1)
+		{
+			*voice = "yea_baby";
+			*dur = 0.0f;
+		}
+		else if (rV == 2)
+		{
+			*voice = "whos_the_man";
+			*dur = 0.0f;
+		}
+		else if (rV == 3)
+		{
+			*voice = "who_wants_some_more";
+			*dur = 1.0f;
+		}
+		else if (rV == 4)
+		{
+			*voice = "yikes";
+			*dur = 0.0f;
+		}
+		else if (rV == 5)
+		{
+			*voice = "yesss";
+			*dur = 1.0f;
+		}
+		else if (rV == 6)
+		{
+			*voice = "yesss2";
+			*dur = 0.0f;
+		}
+		else if (rV == 7)
+		{
+			*voice = "whoo";
+			*dur = 0.0f;
+		}
+		else if (rV == 8)
+		{
+			*voice = "i_am_dangerous";
+			*dur = 1.0f;
+		}
+		else if (rV == 9)
+		{
+			*voice = "i_am_on_fire";
+			*dur = 1.0f;
+		}
+		else
+		{
+			*voice = "whoo2";
+			*dur = 0.5f;
+		}
+	}
 }

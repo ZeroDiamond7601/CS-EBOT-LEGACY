@@ -28,9 +28,11 @@
 #include <string.h>
 #include <ctype.h>
 #include <limits.h>
+#include <stdint.h>
 #include <float.h>
 #include <time.h>
 #include <stdarg.h>
+#include <new>
 
 #pragma warning (disable : 4996) // get rid of this
 
@@ -69,7 +71,7 @@ typedef unsigned short uint16_t;
 //
 // This macro is a null vector.
 //
-#define nullvec Vector::GetNull()
+#define nullvec Vector::GetNull ()
 
 //
 // Function: FormatBuffer
@@ -83,14 +85,17 @@ typedef unsigned short uint16_t;
 // Returns:
 //   Formatted buffer.
 //
-inline char* FormatBuffer(char* format, ...)
+inline char* FormatBuffer(const char* format, ...)
 {
     static char buffer[1024];
     va_list ap;
+
     va_start(ap, format);
-    vsprintf(buffer, format, ap);
+    if (vsnprintf(buffer, sizeof(buffer), format, ap) < 0)
+        buffer[0] = '\0';
     va_end(ap);
-    return buffer;
+
+    return &buffer[0];
 }
 
 //
@@ -208,7 +213,7 @@ namespace Math
     // Remarks:
     //   This eliminates Intel C++ Compiler's warning about float equality/inquality.
     //
-    inline bool FltZero(const float entry)
+    inline bool FltZero(float entry)
     {
         return cabsf(entry) < MATH_ONEPSILON;
     }
@@ -231,7 +236,7 @@ namespace Math
     // Remarks:
     //   This eliminates Intel C++ Compiler's warning about float equality/inquality.
     //
-    inline bool FltEqual(const float entry1, const float entry2)
+    inline bool FltEqual(float entry1, float entry2)
     {
         return cabsf(entry1 - entry2) < MATH_EQEPSILON;
     }
@@ -250,7 +255,7 @@ namespace Math
     // See Also:
     //   <DegreeToRadian>
     //
-    inline float RadianToDegree(const float radian)
+    inline float RadianToDegree(float radian)
     {
         return radian * MATH_R2D;
     }
@@ -269,7 +274,7 @@ namespace Math
     // See Also:
     //   <RadianToDegree>
     //
-    inline float DegreeToRadian(const float degree)
+    inline float DegreeToRadian(float degree)
     {
         return degree * MATH_D2R;
     }
@@ -285,9 +290,9 @@ namespace Math
     // Returns:
     //   Resulting angle.
     //
-    inline float AngleMod(const float angle)
+    inline float AngleMod(float angle)
     {
-        return 0.00549316406f * (static_cast<int>(angle * 182.044444444f) & 65535);
+        return 360.0f / 65536.0f * (static_cast <int> (angle * (65536.0f / 360.0f)) & 65535);
     }
 
     //
@@ -303,11 +308,9 @@ namespace Math
     //
     inline float AngleNormalize(float angle)
     {
-        angle -= 360.0f * croundf(angle * 0.00277777777f);
-        if (angle > 180.0f)
-            angle -= 360.0f;
-        else if (angle < -180.0f)
-            angle += 360.0f;
+        angle = angle - 360.0f * croundf(angle / 360.0f);
+        while (angle > 180.0f) angle -= 360.0f;
+        while (angle < -180.0f) angle += 360.0f;
         return angle;
     }
 }
@@ -340,7 +343,9 @@ public:
     // Parameters:
     //	  scaler - Value for axises.
     //
-    inline Vector(const float scaler = 0.0f) : x(scaler), y(scaler), z(scaler) {}
+    inline Vector(float scaler = 0.0f) : x(scaler), y(scaler), z(scaler)
+    {
+    }
 
     //
     // Function: Vector
@@ -352,7 +357,9 @@ public:
     //	  inputY - Input Y axis.
     //	  inputZ - Input Z axis.
     //
-    inline Vector(const float inputX, const float inputY, const float inputZ) : x(inputX), y(inputY), z(inputZ) {}
+    inline Vector(float inputX, float inputY, float inputZ) : x(inputX), y(inputY), z(inputZ)
+    {
+    }
 
     //
     // Function: Vector
@@ -362,7 +369,9 @@ public:
     // Parameters:
     //	  other - Float pointer.
     //
-    inline Vector(float* other) : x(other[0]), y(other[1]), z(other[2]) {}
+    inline Vector(float* other) : x(other[0]), y(other[1]), z(other[2])
+    {
+    }
 
     //
     // Function: Vector
@@ -372,8 +381,9 @@ public:
     // Parameters:
     //   right - Other Vector, that should be assigned.
     //
-    inline Vector(const Vector& right) : x(right.x), y(right.y), z(right.z) {}
-
+    inline Vector(const Vector& right) : x(right.x), y(right.y), z(right.z)
+    {
+    }
     //
     // Group: Operators.
     //
@@ -398,12 +408,12 @@ public:
         return (&x)[index];
     }
 
-    inline const Vector operator + (const Vector right) const
+    inline const Vector operator + (const Vector& right) const
     {
         return Vector(x + right.x, y + right.y, z + right.z);
     }
 
-    inline const Vector operator - (const Vector right) const
+    inline const Vector operator - (const Vector& right) const
     {
         return Vector(x - right.x, y - right.y, z - right.z);
     }
@@ -413,71 +423,76 @@ public:
         return Vector(-x, -y, -z);
     }
 
-    friend inline const Vector operator * (const float vec, const Vector right)
+    friend inline const Vector operator * (const float vec, const Vector& right)
     {
         return Vector(right.x * vec, right.y * vec, right.z * vec);
     }
 
-    inline const Vector operator * (const float vec) const
+    inline const Vector operator * (float vec) const
     {
         return Vector(vec * x, vec * y, vec * z);
     }
 
-    inline const Vector operator / (const float vec) const
+    inline const Vector operator / (float vec) const
     {
         const float inv = 1.0f / vec;
         return Vector(inv * x, inv * y, inv * z);
     }
 
-    inline const Vector operator ^ (const Vector right) const
+    inline const Vector operator ^ (const Vector& right) const
     {
         return Vector(y * right.z - z * right.y, z * right.x - x * right.z, x * right.y - y * right.x);
     }
 
-    inline float operator | (const Vector right) const
+    inline float operator | (const Vector& right) const
     {
         return x * right.x + y * right.y + z * right.z;
     }
 
-    inline const Vector& operator += (const Vector right)
+    inline const Vector& operator += (const Vector& right)
     {
         x += right.x;
         y += right.y;
         z += right.z;
+
         return *this;
     }
 
-    inline const Vector& operator -= (const Vector right)
+    inline const Vector& operator -= (const Vector& right)
     {
         x -= right.x;
         y -= right.y;
         z -= right.z;
+
         return *this;
     }
 
-    inline const Vector& operator *= (const float vec)
+    inline const Vector& operator *= (float vec)
     {
         x *= vec;
         y *= vec;
         z *= vec;
+
         return *this;
     }
 
-    inline const Vector& operator /= (const float vec)
+    inline const Vector& operator /= (float vec)
     {
         const float inv = 1.0f / vec;
+
         x *= inv;
         y *= inv;
         z *= inv;
+
         return *this;
     }
 
-    inline bool operator == (const Vector right) const
+    inline bool operator == (const Vector& right) const
     {
         return Math::FltEqual(x, right.x) && Math::FltEqual(y, right.y) && Math::FltEqual(z, right.z);
     }
 
-    inline bool operator != (const Vector right) const
+    inline bool operator != (const Vector& right) const
     {
         return !Math::FltEqual(x, right.x) && !Math::FltEqual(y, right.y) && !Math::FltEqual(z, right.z);
     }
@@ -487,9 +502,9 @@ public:
         x = right.x;
         y = right.y;
         z = right.z;
+
         return *this;
     }
-
     //
     // Group: Functions.
     //
@@ -600,6 +615,23 @@ public:
         return Vector(x * length, y * length, 0.0f);
     }
 
+    inline float NormalizeInPlace()
+    {
+        float flLen = GetLength();
+        if (flLen > 0.0)
+        {
+            x = (1 / flLen * x);
+            y = (1 / flLen * y);
+        }
+        else
+        {
+            x = 1.0;
+            y = 0.0;
+        }
+
+        return flLen;
+    }
+
     //
     // Function: IsNull
     //
@@ -623,7 +655,7 @@ public:
     //
     inline static const Vector& GetNull(void)
     {
-        static const Vector& s_null = Vector(0.0f, 0.0f, 0.0f);
+        static const Vector& s_null = Vector(0.0, 0.0, 0.0f);
         return s_null;
     }
 
@@ -640,6 +672,7 @@ public:
         x = Math::AngleNormalize(x);
         y = Math::AngleNormalize(y);
         z = 0.0f;
+
         return *this;
     }
 
@@ -813,7 +846,12 @@ public:
     //
     void Destroy(void)
     {
-        safedel(m_elements);
+        if (m_elements != nullptr)
+        {
+            delete[] m_elements;
+            m_elements = nullptr;
+        }
+
         m_itemSize = 0;
         m_itemCount = 0;
     }
@@ -831,32 +869,35 @@ public:
     //
     bool SetSize(const int newSize, const bool keepData = true)
     {
+        if (newSize < 0)
+            return false;
+
         if (!newSize)
         {
             Destroy();
             return true;
         }
 
-        int checkSize = 0;
-        if (m_resizeStep != 0)
-            checkSize = m_itemCount + m_resizeStep;
-        else
+        int growth = m_resizeStep;
+        if (growth <= 0)
         {
-            checkSize = m_itemCount / 8;
-
-            if (checkSize < 4)
-                checkSize = 4;
-
-            if (checkSize > 1024)
-                checkSize = 1024;
-
-            checkSize += m_itemCount;
+            growth = m_itemCount / 8;
+            if (growth < 4)
+                growth = 4;
+            if (growth > 1024)
+                growth = 1024;
         }
 
+        int checkSize = growth <= INT_MAX - m_itemCount ? m_itemCount + growth : newSize;
         if (newSize > checkSize)
             checkSize = newSize;
 
-        T* buffer = safeloc<T>(checkSize);
+        if (static_cast<size_t>(checkSize) > SIZE_MAX / sizeof(T))
+            return false;
+        T* buffer = new(std::nothrow) T[checkSize]{};
+        if (buffer == nullptr)
+            return false;
+
         if (keepData && m_elements != nullptr)
         {
             if (checkSize < m_itemCount)
@@ -865,13 +906,13 @@ public:
             int i;
             for (i = 0; i < m_itemCount; i++)
                 buffer[i] = m_elements[i];
-
-            delete[] m_elements;
         }
+        else if (!keepData)
+            m_itemCount = 0;
 
+        delete[] m_elements;
         m_elements = buffer;
         m_itemSize = checkSize;
-        buffer = nullptr;
         return true;
     }
 
@@ -937,6 +978,8 @@ public:
     //
     bool SetAt(const int index, const T object, const bool enlarge = true)
     {
+        if (index < 0 || index == INT_MAX)
+            return false;
         if (index >= m_itemSize)
         {
             if (!enlarge || !SetSize(index + 1))
@@ -964,7 +1007,7 @@ public:
     T& GetAt(const int index)
     {
         if (index < 0 || index >= m_itemCount)
-            return m_elements[crandomint(0, m_itemCount - 1)];
+            return m_elements[CRandomInt(0, m_itemCount - 1)];
 
         return m_elements[index];
     }
@@ -1021,17 +1064,15 @@ public:
     //
     bool InsertAt(const int index, const T* objects, const int count = 1, const bool enlarge = true)
     {
-        if (objects == nullptr || count < 1)
+        if (objects == nullptr || index < 0 || count < 1)
             return false;
 
-        int newSize = 0;
+        const int start = m_itemCount > index ? m_itemCount : index;
+        if (count > INT_MAX - start)
+            return false;
+        const int newSize = start + count;
 
-        if (m_itemCount > index)
-            newSize = m_itemCount + count;
-        else
-            newSize = index + count;
-
-        if (newSize >= m_itemSize)
+        if (newSize > m_itemSize)
         {
             if (!enlarge || !SetSize(newSize))
                 return false;
@@ -1094,7 +1135,7 @@ public:
     //
     bool RemoveAt(const int index, const int count = 1)
     {
-        if (index + count > m_itemCount)
+        if (index < 0 || index > m_itemCount || count < 0 || count > m_itemCount - index)
             return false;
 
         if (count < 1)
@@ -1105,6 +1146,9 @@ public:
         int i;
         for (i = index; i < m_itemCount; i++)
             m_elements[i] = m_elements[i + count];
+
+        for (int tail = m_itemCount; tail < m_itemCount + count; ++tail)
+            m_elements[tail] = T{};
 
         return true;
     }
@@ -1210,7 +1254,10 @@ public:
             return;
         }
 
-        T* buffer = safeloc<T>(m_itemCount);
+        T* buffer = new(std::nothrow) T[m_itemCount];
+        if (buffer == nullptr)
+            return;
+
         if (m_elements != nullptr)
         {
             int i;
@@ -1222,7 +1269,6 @@ public:
 
         m_elements = buffer;
         m_itemSize = m_itemCount;
-        buffer = nullptr;
     }
 
     //
@@ -1243,9 +1289,10 @@ public:
     // Function: PopNoReturn
     //  Pops element from array.
     //
-    T PopNoReturn(void)
+    void PopNoReturn(void)
     {
-        RemoveAt(m_itemCount - 1);
+        if (m_itemCount > 0)
+            RemoveAt(m_itemCount - 1);
     }
 
     T& Last(void)
@@ -1298,7 +1345,10 @@ public:
     //
     T& GetRandomElement(void) const
     {
-        return m_elements[crandomint(0, m_itemCount - 1)];
+        if (m_itemCount < 2)
+            return m_elements[0];
+
+        return m_elements[CRandomInt(0, m_itemCount - 1)];
     }
 
     Array <T>& operator = (const Array <T>& other)
@@ -1321,9 +1371,12 @@ template <typename T1, typename T2> struct Pair
 public:
     T1 first;
     T2 second;
+
 public:
     Pair <T1, T2>(void) : first(T1()), second(T2()) {}
+
     Pair(const T1& f, const T2& s) : first(f), second(s) {}
+
     template <typename A1, typename A2> Pair(const Pair <A1, A2>& right) : first(right.first), second(right.second) {}
 };
 
@@ -1350,23 +1403,26 @@ private:
     // Parameters:
     //  size - New size of buffer.
     //
-    void UpdateBufferSize(const int size)
+    bool UpdateBufferSize(const int size)
     {
-        if (size <= m_allocatedSize)
-            return;
+        if (size < 0)
+            return false;
+        if (m_bufferPtr != nullptr && size <= m_allocatedSize)
+            return true;
 
-        m_allocatedSize = size + 16;
-        char* tempBuffer = safeloc<char>(size + 1);
+        char* tempBuffer = new(std::nothrow) char[static_cast<size_t>(size) + 1];
+        if (tempBuffer == nullptr)
+            return false;
+
         if (m_bufferPtr != nullptr)
-        {
-            cstrcpy(tempBuffer, m_bufferPtr);
-            tempBuffer[m_stringLength] = 0;
-            delete[] m_bufferPtr;
-        }
+            cmemmove(tempBuffer, m_bufferPtr, static_cast<size_t>(m_stringLength) + 1);
+        else
+            tempBuffer[0] = '\0';
 
+        delete[] m_bufferPtr;
         m_bufferPtr = tempBuffer;
         m_allocatedSize = size;
-        tempBuffer = nullptr;
+        return true;
     }
 
     //
@@ -1389,22 +1445,17 @@ private:
     // Parameters:
     //  length - Initial length of string.
     //
-    void Initialize(const int length)
+    bool Initialize(const int length)
     {
-        const int freeSize = m_allocatedSize - m_stringLength - 1;
-        if (length <= freeSize)
-            return;
+        if (length < 0 || length > INT_MAX - m_stringLength)
+            return false;
+        const int required = m_stringLength + length;
+        if (required <= m_allocatedSize)
+            return UpdateBufferSize(required);
 
-        int delta = 4;
-        if (m_allocatedSize > 64)
-            delta = m_allocatedSize * 0.5;
-        else if (m_allocatedSize > 8)
-            delta = 16;
-
-        if (freeSize + delta < length)
-            delta = length - freeSize;
-
-        UpdateBufferSize(m_allocatedSize + delta);
+        const int delta = m_allocatedSize > 64 ? m_allocatedSize / 2 : (m_allocatedSize > 8 ? 16 : 4);
+        const int grown = delta <= INT_MAX - m_allocatedSize ? m_allocatedSize + delta : required;
+        return UpdateBufferSize(grown > required ? grown : required);
     }
 
     //
@@ -1416,7 +1467,9 @@ private:
     //
     void CorrectIndex(int& index) const
     {
-        if (index > m_stringLength)
+        if (index < 0)
+            index = 0;
+        else if (index > m_stringLength)
             index = m_stringLength;
     }
 
@@ -1428,11 +1481,13 @@ private:
     //  index - Location to insert space.
     //  size - Size of space insert.
     //
-    void InsertSpace(int& index, const int size)
+    bool InsertSpace(int& index, const int size)
     {
         CorrectIndex(index);
-        Initialize(size);
+        if (!Initialize(size))
+            return false;
         MoveItems(index + size, index);
+        return true;
     }
 
     //
@@ -1461,7 +1516,11 @@ public:
         m_stringLength = 0;
     }
 
-    ~String(void) { safedel(m_bufferPtr); }
+    ~String(void)
+    {
+        if (m_bufferPtr)
+            delete[] m_bufferPtr;
+    }
 
     String(const char* bufferPtr)
     {
@@ -1531,7 +1590,7 @@ public:
     //
     float ToFloat(void)
     {
-        return catof(m_bufferPtr);
+        return catof(GetBuffer());
     }
 
     //
@@ -1543,7 +1602,7 @@ public:
     //
     int ToInt(void) const
     {
-        return catoi(m_bufferPtr);
+        return catoi(GetBuffer());
     }
 
     //
@@ -1552,7 +1611,8 @@ public:
     //
     void ReleaseBuffer(void)
     {
-        ReleaseBuffer(cstrlen(m_bufferPtr));
+        if (m_bufferPtr != nullptr)
+            ReleaseBuffer(static_cast<int>(strlen(m_bufferPtr)));
     }
 
     //
@@ -1564,6 +1624,8 @@ public:
     //
     void ReleaseBuffer(const int newLength)
     {
+        if (m_bufferPtr == nullptr || newLength < 0 || newLength > m_allocatedSize)
+            return;
         m_bufferPtr[newLength] = 0;
         m_stringLength = newLength;
     }
@@ -1580,10 +1642,7 @@ public:
     //
     char* GetBuffer(const int minLength)
     {
-        if (minLength >= m_allocatedSize)
-            UpdateBufferSize(minLength + 1);
-
-        return m_bufferPtr;
+        return UpdateBufferSize(minLength) ? m_bufferPtr : nullptr;
     }
 
     //
@@ -1599,8 +1658,14 @@ public:
     char* GetBufferSetLength(const int length)
     {
         char* buffer = GetBuffer(length);
+        if (buffer == nullptr)
+            return nullptr;
+        if (length > m_stringLength)
+            memset(buffer + m_stringLength, 0, static_cast<size_t>(length - m_stringLength));
+
         m_stringLength = length;
         m_bufferPtr[length] = 0;
+
         return buffer;
     }
 
@@ -1613,9 +1678,19 @@ public:
     //
     void Append(const char* bufferPtr)
     {
-        UpdateBufferSize(m_stringLength + cstrlen(bufferPtr) + 1);
-        cstrcat(m_bufferPtr, bufferPtr);
-        m_stringLength = cstrlen(m_bufferPtr);
+        if (bufferPtr == nullptr)
+            return;
+        const size_t length = strlen(bufferPtr);
+        const auto base = reinterpret_cast<uintptr_t>(m_bufferPtr);
+        const auto source = reinterpret_cast<uintptr_t>(bufferPtr);
+        const bool aliases = m_bufferPtr != nullptr && source >= base &&
+            source - base <= static_cast<size_t>(m_stringLength);
+        if (length > static_cast<size_t>(INT_MAX) || !Initialize(static_cast<int>(length)))
+            return;
+        if (aliases)
+            bufferPtr = m_bufferPtr + (source - base);
+        cmemmove(m_bufferPtr + m_stringLength, bufferPtr, length + 1);
+        m_stringLength += static_cast<int>(length);
     }
 
     //
@@ -1627,9 +1702,10 @@ public:
     //
     void Append(const char input)
     {
-        UpdateBufferSize(m_stringLength + 2);
-        m_bufferPtr[m_stringLength] = input;
-        m_bufferPtr[m_stringLength++] = 0;
+        if (input == '\0' || !Initialize(1))
+            return;
+        m_bufferPtr[m_stringLength++] = input;
+        m_bufferPtr[m_stringLength] = '\0';
     }
 
     //
@@ -1641,10 +1717,7 @@ public:
     //
     void Append(const String& inputString)
     {
-        const char* bufferPtr = inputString.GetBuffer();
-        UpdateBufferSize(m_stringLength + cstrlen(bufferPtr));
-        cstrcat(m_bufferPtr, bufferPtr);
-        m_stringLength = cstrlen(m_bufferPtr);
+        Append(inputString.GetBuffer());
     }
 
     //
@@ -1658,10 +1731,13 @@ public:
     {
         va_list ap;
         char buffer[1024];
+
         va_start(ap, fmt);
-        vsprintf(buffer, fmt, ap);
+        const int written = vsnprintf(buffer, sizeof(buffer), fmt, ap);
         va_end(ap);
-        Append(buffer);
+
+        if (written >= 0)
+            Append(buffer);
     }
 
     //
@@ -1683,9 +1759,9 @@ public:
     // Parameters:
     //  input - Character to assign.
     //
-    void Assign(const char input)
+    void Assign(char input)
     {
-        const char psz[2] = { input, 0 };
+        char psz[2] = { input, 0 };
         Assign(psz);
     }
 
@@ -1700,19 +1776,15 @@ public:
     {
         if (bufferPtr == nullptr)
         {
-            UpdateBufferSize(1);
-            m_stringLength = 0;
+            Empty();
             return;
         }
 
-        UpdateBufferSize(cstrlen(bufferPtr));
-        if (m_bufferPtr != nullptr)
-        {
-            cstrcpy(m_bufferPtr, bufferPtr);
-            m_stringLength = cstrlen(m_bufferPtr);
-        }
-        else
-            m_stringLength = 0;
+        const size_t length = strlen(bufferPtr);
+        if (length > static_cast<size_t>(INT_MAX) || !UpdateBufferSize(static_cast<int>(length)))
+            return;
+        cmemmove(m_bufferPtr, bufferPtr, length + 1);
+        m_stringLength = static_cast<int>(length);
     }
 
     //
@@ -1726,10 +1798,13 @@ public:
     {
         va_list ap;
         char buffer[1024];
+
         va_start(ap, fmt);
-        vsprintf(buffer, fmt, ap);
+        const int written = vsnprintf(buffer, sizeof(buffer), fmt, ap);
         va_end(ap);
-        Assign(buffer);
+
+        if (written >= 0)
+            Assign(buffer);
     }
 
     //
@@ -1790,11 +1865,6 @@ public:
         return ToInt();
     }
 
-    operator int8_t(void)
-    {
-        return static_cast<int8_t>(ToInt());
-    }
-
     operator long(void)
     {
         return static_cast<long>(ToInt());
@@ -1814,6 +1884,7 @@ public:
     {
         String result(s1);
         result += s2;
+
         return result;
     }
 
@@ -1821,6 +1892,7 @@ public:
     {
         String result(holder);
         result += ch;
+
         return result;
     }
 
@@ -1828,6 +1900,7 @@ public:
     {
         String result(ch);
         result += holder;
+
         return result;
     }
 
@@ -1835,6 +1908,7 @@ public:
     {
         String result(holder);
         result += str;
+
         return result;
     }
 
@@ -1842,6 +1916,7 @@ public:
     {
         String result(const_cast <char*> (str));
         result += holder;
+
         return result;
     }
 
@@ -1936,24 +2011,16 @@ public:
     //
     String Mid(const int startIndex, int count = -1)
     {
-        if (startIndex >= m_stringLength || m_bufferPtr == nullptr)
-            return nullptr;
+        if (startIndex < 0 || startIndex >= m_stringLength || count < -1)
+            return String();
 
-        if (count == -1)
+        if (count == -1 || count > m_stringLength - startIndex)
             count = m_stringLength - startIndex;
-        else if (startIndex + count >= m_stringLength)
-            count = m_stringLength - startIndex;
-
-        int i = 0, j = 0;
-        char* holder = safeloc<char>(m_stringLength + 1);
-        for (i = startIndex; i < startIndex + count; i++)
-            holder[j++] = m_bufferPtr[i];
 
         String result;
-        holder[j] = 0;
-        result.Assign(holder);
-
-        safedel(holder);
+        char* buffer = result.GetBufferSetLength(count);
+        if (buffer != nullptr)
+            memcpy(buffer, m_bufferPtr + startIndex, count);
         return result;
     }
 
@@ -1969,7 +2036,7 @@ public:
     //
     String Mid(const int startIndex)
     {
-        return Mid(startIndex, m_stringLength - startIndex);
+        return Mid(startIndex, -1);
     }
 
     //
@@ -1999,6 +2066,8 @@ public:
     //
     String Right(int count)
     {
+        if (count <= 0)
+            return String();
         if (count > m_stringLength)
             count = m_stringLength;
 
@@ -2248,9 +2317,9 @@ public:
         if (!string.m_stringLength)
             return startIndex;
 
-        int j;
         for (; startIndex < m_stringLength; startIndex++)
         {
+            int j;
             for (j = 0; j < string.m_stringLength && startIndex + j < m_stringLength; j++)
             {
                 if (m_bufferPtr[startIndex + j] != string.m_bufferPtr[j])
@@ -2323,6 +2392,9 @@ public:
     //
     String& TrimRight(void)
     {
+        if (IsEmpty())
+            return *this;
+
         char* str = m_bufferPtr;
         char* last = nullptr;
 
@@ -2340,7 +2412,7 @@ public:
         }
 
         if (last != nullptr)
-            Delete(last - m_bufferPtr);
+            ReleaseBuffer(static_cast<int>(last - m_bufferPtr));
 
         return *this;
     }
@@ -2354,6 +2426,9 @@ public:
     //
     String& TrimLeft(void)
     {
+        if (IsEmpty())
+            return *this;
+
         char* str = m_bufferPtr;
 
         while (IsTrimChar(*str))
@@ -2395,6 +2470,8 @@ public:
     //
     void TrimRight(const char ch)
     {
+        if (IsEmpty() || ch == '\0')
+            return;
         const char* str = m_bufferPtr;
         const char* last = nullptr;
 
@@ -2427,6 +2504,8 @@ public:
     //
     void TrimLeft(const char ch)
     {
+        if (IsEmpty() || ch == '\0')
+            return;
         char* str = m_bufferPtr;
 
         while (ch == *str)
@@ -2448,7 +2527,8 @@ public:
     //
     int Insert(int index, const char ch)
     {
-        InsertSpace(index, 1);
+        if (ch == '\0' || !InsertSpace(index, 1))
+            return m_stringLength;
 
         m_bufferPtr[index] = ch;
         m_stringLength++;
@@ -2474,12 +2554,16 @@ public:
         if (!string.m_stringLength)
             return m_stringLength;
 
-        const int numInsertChars = string.m_stringLength;
-        InsertSpace(index, numInsertChars);
+        if (&string == this)
+        {
+            const String copy(string);
+            return Insert(index, copy);
+        }
 
-        int i;
-        for (i = 0; i < numInsertChars; i++)
-            m_bufferPtr[index + i] = string[i];
+        const int numInsertChars = string.m_stringLength;
+        if (!InsertSpace(index, numInsertChars))
+            return m_stringLength;
+        cmemmove(m_bufferPtr + index, string.m_bufferPtr, numInsertChars);
 
         m_stringLength += numInsertChars;
         return m_stringLength;
@@ -2575,7 +2659,9 @@ public:
     //
     int Delete(const int index, int count = 1)
     {
-        if (index + count > m_stringLength)
+        if (index < 0 || index >= m_stringLength || count <= 0)
+            return m_stringLength;
+        if (count > m_stringLength - index)
             count = m_stringLength - index;
 
         if (count > 0)
@@ -2654,9 +2740,11 @@ public:
     // See Also:
     //  <Array>
     //
-    Array <String> Split(char* separator)
+    Array <String> Split(const char* separator)
     {
         Array <String> holder;
+        if (IsEmpty() || separator == nullptr)
+            return holder;
         int tokenLength, index = 0;
 
         do
@@ -2688,7 +2776,7 @@ public:
     //
     Array <String> Split(const char separator)
     {
-        char sep[2] = { separator, 0x0 };
+        const char sep[2] = { separator, 0x0 };
         return Split(sep);
     }
 };
@@ -2700,8 +2788,8 @@ public:
 class File
 {
 protected:
-    FILE* m_handle;
-    int m_fileSize;
+    FILE* m_handle = nullptr;
+    int m_fileSize = 0;
 
     //
     // Group: (Con/De)structors
@@ -2712,11 +2800,9 @@ public:
     // Function: File
     //  Default file class, constructor.
     //
-    File(void)
-    {
-        m_handle = nullptr;
-        m_fileSize = 0;
-    }
+    File() = default;
+    File(const File&) = delete;
+    File& operator=(const File&) = delete;
 
     //
     // Function: File
@@ -2749,12 +2835,19 @@ public:
     //
     bool Open(const String& fileName, const String& mode)
     {
+        Close();
+        if (fileName.IsEmpty() || mode.IsEmpty())
+            return false;
         if ((m_handle = fopen(fileName.GetBuffer(), mode.GetBuffer())) == nullptr)
             return false;
 
-        fseek(m_handle, 0L, SEEK_END);
-        m_fileSize = ftell(m_handle);
-        fseek(m_handle, 0L, SEEK_SET);
+        const long size = fseek(m_handle, 0L, SEEK_END) == 0 ? ftell(m_handle) : -1;
+        if (size < 0 || size > INT_MAX || fseek(m_handle, 0L, SEEK_SET) != 0)
+        {
+            Close();
+            return false;
+        }
+        m_fileSize = static_cast<int>(size);
 
         return true;
     }
@@ -2763,15 +2856,17 @@ public:
     // Function: Close
     //  Closes file, and destroys STDIO file object.
     //
-    void Close(void)
+    bool Close(void)
     {
+        bool closed = true;
         if (m_handle != nullptr)
         {
-            fclose(m_handle);
+            closed = fclose(m_handle) == 0;
             m_handle = nullptr;
         }
 
         m_fileSize = 0;
+        return closed;
     }
 
     //
@@ -2783,7 +2878,7 @@ public:
     //
     bool Eof(void)
     {
-        return feof(m_handle) ? true : false;
+        return m_handle == nullptr || feof(m_handle) || ferror(m_handle);
     }
 
     //
@@ -2795,7 +2890,7 @@ public:
     //
     bool Flush(void)
     {
-        return fflush(m_handle) ? false : true;
+        return m_handle != nullptr && fflush(m_handle) == 0;
     }
 
     //
@@ -2807,7 +2902,7 @@ public:
     //
     int GetCharacter(void)
     {
-        return fgetc(m_handle);
+        return m_handle != nullptr ? fgetc(m_handle) : EOF;
     }
 
     //
@@ -2823,7 +2918,7 @@ public:
     //
     char* GetBuffer(char* buffer, const int count)
     {
-        return fgets(buffer, count, m_handle);
+        return m_handle != nullptr && buffer != nullptr && count > 0 ? fgets(buffer, count, m_handle) : nullptr;
     }
 
     //
@@ -2839,7 +2934,13 @@ public:
     //
     bool GetBuffer(String& buffer, const int count)
     {
-        return !String(fgets(buffer, count, m_handle)).IsEmpty();
+        if (count <= 0 || m_handle == nullptr)
+            return false;
+        char* line = buffer.GetBuffer(count - 1);
+        if (line == nullptr || GetBuffer(line, count) == nullptr)
+            return false;
+        buffer.ReleaseBuffer();
+        return true;
     }
 
     //
@@ -2854,6 +2955,8 @@ public:
     //
     int Print(const char* format, ...)
     {
+        if (m_handle == nullptr || format == nullptr)
+            return 0;
         va_list ap;
         va_start(ap, format);
         const int written = vfprintf(m_handle, format, ap);
@@ -2877,7 +2980,7 @@ public:
     //
     char PutCharacter(const char ch)
     {
-        return static_cast<char>(fputc(ch, m_handle));
+        return static_cast<char>(m_handle != nullptr ? fputc(ch, m_handle) : EOF);
     }
 
     //
@@ -2892,10 +2995,7 @@ public:
     //
     bool PutString(const String buffer)
     {
-        if (fputs(buffer.GetBuffer(), m_handle) < 0)
-            return false;
-
-        return true;
+        return m_handle != nullptr && fputs(buffer.GetBuffer(), m_handle) >= 0;
     }
 
     //
@@ -2912,7 +3012,8 @@ public:
     //
     int Read(void* buffer, const int size, const int count = 1)
     {
-        return fread(buffer, size, count, m_handle);
+        return m_handle != nullptr && buffer != nullptr && size > 0 && count > 0 ?
+            static_cast<int>(fread(buffer, size, count, m_handle)) : 0;
     }
 
     //
@@ -2929,7 +3030,8 @@ public:
     //
     int Write(void* buffer, const int size, const int count = 1)
     {
-        return fwrite(buffer, size, count, m_handle);
+        return m_handle != nullptr && buffer != nullptr && size > 0 && count > 0 ?
+            static_cast<int>(fwrite(buffer, size, count, m_handle)) : 0;
     }
 
     //
@@ -2945,10 +3047,7 @@ public:
     //
     bool Seek(const long offset, const int origin)
     {
-        if (fseek(m_handle, offset, origin) != 0)
-            return false;
-
-        return true;
+        return m_handle != nullptr && fseek(m_handle, offset, origin) == 0;
     }
 
     //
@@ -2957,7 +3056,8 @@ public:
     //
     void Rewind(void)
     {
-        rewind(m_handle);
+        if (m_handle != nullptr)
+            rewind(m_handle);
     }
 
     //
@@ -3153,8 +3253,10 @@ public:
       va_list ap; \
       \
       va_start (ap, format); \
-      vsprintf (buffer, format, ap); \
+      const int written = vsnprintf (buffer, sizeof(buffer), format, ap); \
       va_end (ap); \
+      if (written < 0) \
+         return; \
       \
       if (flags & LM_CONSOLE) \
          m_logger->EchoWithTag ("(%s): %s", logStr, buffer); \
@@ -3235,4 +3337,10 @@ template <typename T1, typename T2> inline Pair <T1, T2> MakePair(T1 first, T2 s
 {
     return Pair <T1, T2>(first, second);
 }
+
+
+// @DEPRECATEME@
+#define ITERATE_ARRAY(arrayName, iteratorName) \
+   for (int iteratorName = 0; iteratorName != arrayName.GetElementNumber (); iteratorName++)
+
 #endif // RUNTIME_INCLUDED

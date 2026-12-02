@@ -1,4 +1,4 @@
-﻿//
+//
 // Copyright (c) 2003-2009, by Yet Another POD-Bot Development Team.
 //
 // Permission is hereby granted, free of charge, to any person obtaining a
@@ -23,8 +23,10 @@
 //
 
 #include <core.h>
+#include <cmath>
 
 ConVar ebot_quota("ebot_quota", "10");
+ConVar ebot_join_delay("ebot_join_delay", "0.25");
 ConVar ebot_forceteam("ebot_force_team", "any");
 ConVar ebot_auto_players("ebot_auto_players", "-1");
 
@@ -36,26 +38,29 @@ ConVar ebot_nametag("ebot_name_tag", "2");
 ConVar ebot_ping("ebot_fake_ping", "1");
 ConVar ebot_display_avatar("ebot_display_avatar", "1");
 
-ConVar ebot_keep_slots("ebot_keep_slots", "1");
+ConVar ebot_autovacate("ebot_auto_vacate", "1");
 ConVar ebot_save_bot_names("ebot_save_bot_names", "0");
 
 ConVar ebot_random_join_quit("ebot_random_join_quit", "0");
 ConVar ebot_stay_min("ebot_stay_min", "120"); // 2 minutes
 ConVar ebot_stay_max("ebot_stay_max", "3600"); // 1 hours
 
-ConVar ebot_show_as_fakeclient("ebot_show_as_fakeclient", "0");
+ConVar ebot_always_use_2d("ebot_always_use_2d_heuristic", "0");
+ConVar ebot_heuristic_type("ebot_heuristic_type", "-1");
 
 // this is a bot manager class constructor
 BotControl::BotControl(void)
 {
 	m_lastWinner = -1;
+
 	m_economicsGood[TEAM_TERRORIST] = true;
 	m_economicsGood[TEAM_COUNTER] = true;
+
 	cmemset(m_bots, 0, sizeof(m_bots));
 	InitQuota();
 }
 
-// this is a bot manager class destructor, do not use engine->GetMaxClients() here !!
+// this is a bot manager class destructor, do not use engine->GetMaxClients () here !!
 BotControl::~BotControl(void)
 {
 	for (auto& bot : m_bots)
@@ -71,24 +76,27 @@ BotControl::~BotControl(void)
 // this function calls gamedll player() function, in case to create player entity in game
 void BotControl::CallGameEntity(entvars_t* vars)
 {
-	CALL_GAME_ENTITY(PLID, "player", vars);
+	if (g_isMetamod)
+	{
+		CALL_GAME_ENTITY(PLID, "player", vars);
+		return;
+	}
+
+	static EntityPtr_t playerFunction = nullptr;
+	if (playerFunction == nullptr && g_gameLib != nullptr)
+		playerFunction = (EntityPtr_t)g_gameLib->GetFunctionAddr("player");
+
+	if (playerFunction != nullptr)
+		(*playerFunction) (vars);
 }
 
 // this function completely prepares bot entity (edict) for creation, creates team, skill, sets name etc, and
 // then sends result to bot constructor
-int BotControl::CreateBot(const String name, int skill, int personality, const int team, const int member)
+int BotControl::CreateBot(String name, int skill, int personality, int team, int member, bool scheduled)
 {
-	if (g_numWaypoints < 1) // don't allow creating bots with no waypoints loaded
+	if (g_numWaypoints <= 0 && !CanUseWaypointFreeNavigation())
 	{
-		ServerPrint("No any waypoints for this map, Cannot Add E-BOT");
-		ServerPrint("You can input 'ebot wp menu' to make waypoint");
-		CenterPrint("No any waypoints for this map, Cannot Add E-BOT");
-		CenterPrint("You can input 'ebot wp menu' to make waypoint");
-		return -1;
-	}
-	else if (g_waypointsChanged) // don't allow creating bots with changed waypoints (distance tables are messed up)
-	{
-		CenterPrint("Waypoints has been changed. Load waypoints again...");
+		ServerPrint("Cannot add E-Bot until navigation is available");
 		return -1;
 	}
 
@@ -97,28 +105,28 @@ int BotControl::CreateBot(const String name, int skill, int personality, const i
 		if (ebot_difficulty.GetInt() >= 4)
 			skill = 100;
 		else if (ebot_difficulty.GetInt() == 3)
-			skill = crandomint(79, 99);
+			skill = CRandomInt(79, 99);
 		else if (ebot_difficulty.GetInt() == 2)
-			skill = crandomint(50, 79);
+			skill = CRandomInt(50, 79);
 		else if (ebot_difficulty.GetInt() == 1)
-			skill = crandomint(30, 50);
+			skill = CRandomInt(30, 50);
 		else if (ebot_difficulty.GetInt() == 0)
-			skill = crandomint(1, 30);
+			skill = CRandomInt(1, 30);
 		else
 		{
 			const int maxSkill = ebot_maxskill.GetInt();
 			const int minSkill = (ebot_minskill.GetInt() == 0) ? 1 : ebot_minskill.GetInt();
 
 			if (maxSkill <= 100 && minSkill > 0)
-				skill = crandomint(minSkill, maxSkill);
+				skill = CRandomInt(minSkill, maxSkill);
 			else
-				skill = crandomint(0, 100);
+				skill = CRandomInt(0, 100);
 		}
 	}
 
 	if (personality < 0 || personality > 2)
 	{
-		const int randomPrecent = crandomint(1, 3);
+		const int randomPrecent = CRandomInt(1, 3);
 
 		if (randomPrecent == 1)
 			personality = PERSONALITY_NORMAL;
@@ -129,50 +137,38 @@ int BotControl::CreateBot(const String name, int skill, int personality, const i
 	}
 
 	char outputName[33];
-	bool addTag = true;
+	const bool reuseSaved = name.IsEmpty() && ebot_save_bot_names.GetBool() && !m_savedBotNames.IsEmpty();
+	const bool addTag = !reuseSaved && !(scheduled && !name.IsEmpty());
+	int pickedName = -1;
 
 	// restore the bot name
-	if (ebot_save_bot_names.GetBool() && !m_savedBotNames.IsEmpty())
+	if (reuseSaved)
 	{
-		sprintf(outputName, "%s", (char*)m_savedBotNames.Pop());
-		addTag = false;
+		snprintf(outputName, sizeof(outputName), "%s", m_savedBotNames.Last().GetBuffer());
 	}
-	else if (IsNullString(name))
+	else if (name.GetLength() <= 0)
 	{
-		bool getName = false;
-		if (!g_botNames.IsEmpty())
+		int available = 0;
+		ITERATE_ARRAY(g_botNames, i)
 		{
-			uint16_t i;
-			for (i = 0; i < g_botNames.Size(); i++)
+			if (!g_botNames[i].isUsed)
+				++available;
+		}
+		int choice = available > 0 ? CRandomInt(0, available - 1) : -1;
+		ITERATE_ARRAY(g_botNames, i)
+		{
+			if (choice >= 0 && !g_botNames[i].isUsed && choice-- == 0)
 			{
-				if (!g_botNames[i].isUsed)
-				{
-					getName = true;
-					break;
-				}
+				pickedName = i;
+				snprintf(outputName, sizeof(outputName), "%s", g_botNames[i].name.GetBuffer());
+				break;
 			}
 		}
-
-		if (getName)
-		{
-			bool nameUse = true;
-
-			while (nameUse)
-			{
-				NameItem& botName = g_botNames.Random();
-				if (!botName.isUsed)
-				{
-					nameUse = false;
-					botName.isUsed = true;
-					cvsnprintf(outputName, sizeof(outputName), "%s", (char*)botName.name);
-				}
-			}
-		}
-		else
-			sprintf(outputName, "e-bot %i", crandomint(1, 9999)); // just pick ugly random name
+		if (pickedName < 0)
+			snprintf(outputName, sizeof(outputName), "e-bot %i", CRandomInt(1, 9999));
 	}
 	else
-		sprintf(outputName, "%s", (const char*)name);
+		snprintf(outputName, sizeof(outputName), "%s", name.GetBuffer());
 
 	char botName[64];
 	if (ebot_nametag.GetInt() == 2 && addTag)
@@ -182,17 +178,46 @@ int BotControl::CreateBot(const String name, int skill, int personality, const i
 	else
 		cstrncpy(botName, outputName, sizeof(botName));
 
-	edict_t* bot = (*g_engfuncs.pfnCreateFakeClient) (botName);
-	if (FNullEnt(bot))
+	edict_t* bot = nullptr;
+	if (FNullEnt((bot = (*g_engfuncs.pfnCreateFakeClient) (botName))))
 	{
-		CenterPrint("Unable to create E-Bot, Maximum players reached (%d/%d)", engine->GetMaxClients(), engine->GetMaxClients());
+		CenterPrint(" Unable to create E-Bot, Maximum players reached (%d/%d)", engine->GetMaxClients(), engine->GetMaxClients());
 		return -2;
 	}
 
 	const int index = ENTINDEX(bot) - 1;
-	m_bots[index] = new(std::nothrow) Bot(bot, skill, personality, team, member);
-	if (m_bots[index] == nullptr)
+	if (index < 0 || index >= engine->GetMaxClients() || bot->free)
 		return -1;
+	if (m_bots[index] != nullptr)
+	{
+		if (m_bots[index]->m_edictSerial == bot->serialnumber)
+			return -1;
+		Free(index);
+	}
+
+	const int serial = bot->serialnumber;
+	if (pickedName >= 0)
+		g_botNames[pickedName].isUsed = true;
+	std::unique_ptr<Bot> instance(new(std::nothrow) Bot(bot, skill, personality, team, member));
+	if (instance != nullptr)
+		instance->m_registeredNameIndex = pickedName;
+	else if (pickedName >= 0)
+		g_botNames[pickedName].isUsed = false;
+
+	if (instance == nullptr || !instance->m_clientAccepted || bot->free || bot->serialnumber != serial)
+	{
+		if (!bot->free && bot->serialnumber == serial)
+		{
+			const int userId = g_engfuncs.pfnGetPlayerUserId != nullptr ? GETPLAYERUSERID(bot) : -1;
+			if (userId > 0)
+				ServerCommand("kick #%d", userId);
+			bot->v.flags |= FL_KILLME;
+		}
+		return -1;
+	}
+	m_bots[index] = instance.release();
+	if (reuseSaved)
+		m_savedBotNames.PopNoReturn();
 
 	ServerPrint("Connecting E-Bot - %s | Skill %d", botName, skill);
 	return index;
@@ -201,23 +226,24 @@ int BotControl::CreateBot(const String name, int skill, int personality, const i
 // this function returns index of bot (using own bot array)
 int BotControl::GetIndex(edict_t* ent)
 {
-	if (FNullEnt(ent))
+	if (FNullEnt(ent) || ent->free)
 		return -1;
 
 	const int index = ENTINDEX(ent) - 1;
-	if (index < 0 || index > 31)
+	if (index < 0 || index >= 32)
 		return -1;
 
-	if (m_bots[index] != nullptr)
+	if (m_bots[index] != nullptr && m_bots[index]->pev == &ent->v &&
+		m_bots[index]->m_edictSerial == ent->serialnumber)
 		return index;
 
 	return -1; // if no edict, return -1;
 }
 
 // this function returns index of bot (using own bot array)
-int BotControl::GetIndex(const int index)
+int BotControl::GetIndex(int index)
 {
-	if (index < 0 || index > 31)
+	if (index < 0 || index >= 32)
 		return -1;
 
 	if (m_bots[index] != nullptr)
@@ -227,12 +253,15 @@ int BotControl::GetIndex(const int index)
 }
 
 // this function finds a bot specified by index, and then returns pointer to it (using own bot array)
-Bot* BotControl::GetBot(const int index)
+Bot* BotControl::GetBot(int index)
 {
-	if (index < 0 || index > 31)
+	if (index < 0 || index >= 32)
 		return nullptr;
 
-	return m_bots[index]; // if bot not exist, it will already return nullptr
+	if (m_bots[index] != nullptr)
+		return m_bots[index];
+
+	return nullptr; // no bot
 }
 
 // same as above, but using bot entity
@@ -244,7 +273,8 @@ Bot* BotControl::GetBot(edict_t* ent)
 // this function finds one bot, alive bot :)
 Bot* BotControl::FindOneValidAliveBot(void)
 {
-	MiniArray <uint8_t> foundBots(33);
+	Array <int> foundBots;
+
 	for (const auto& bot : m_bots)
 	{
 		if (bot != nullptr && bot->m_isAlive)
@@ -252,60 +282,175 @@ Bot* BotControl::FindOneValidAliveBot(void)
 	}
 
 	if (!foundBots.IsEmpty())
-		return m_bots[foundBots.Random()];
+		return m_bots[foundBots.GetRandomElement()];
 
 	return nullptr;
 }
 
 void BotControl::DoJoinQuitStuff(void)
 {
+	const float now = engine->GetTime();
 	if (!ebot_random_join_quit.GetBool())
+	{
+		if (m_randomPopulationActive)
+		{
+			for (Bot* bot : m_bots)
+			{
+				if (bot != nullptr)
+					bot->m_stayTime = 0.0f;
+			}
+			for (int i = m_creationTab.GetElementNumber() - 1; i >= 0; --i)
+			{
+				const CreateItem& item = m_creationTab[i];
+				if (item.scheduled)
+				{
+					if (!item.name.IsEmpty())
+						m_savedBotNames.Push(item.name);
+					m_creationTab.RemoveAt(i);
+				}
+			}
+			m_randomPopulationActive = false;
+		}
+		return;
+	}
+
+	const float min = ebot_stay_min.GetFloat();
+	const float max = ebot_stay_max.GetFloat();
+	if (std::isfinite(min) && std::isfinite(max) && min > 0.0f && min <= max)
+	{
+		m_stayMin = min;
+		m_stayMax = max;
+		m_invalidStayBounds = false;
+	}
+	else if (!m_invalidStayBounds)
+	{
+		ServerPrint("Invalid eBot stay bounds. Using the last valid settings.");
+		m_invalidStayBounds = true;
+	}
+
+	if (!m_randomPopulationActive)
+	{
+		m_randomPopulationActive = true;
+		m_nextJoin = now + CRandomFloat(2.0f, 8.0f);
+		m_nextDeparture = now;
+	}
+
+	CheckBotNum();
+	const int capacity = cmax(0, engine->GetMaxClients() - GetHumansNum() - (ebot_autovacate.GetBool() ? 1 : 0));
+	const int desired = cclamp(ebot_quota.GetInt(), 0, capacity);
+	const int bots = GetBotsNum();
+	int pendingKicks = 0;
+	for (const Bot* bot : m_bots)
+	{
+		if (bot != nullptr && bot->m_kickPending)
+			++pendingKicks;
+	}
+
+	Bot* departure = nullptr;
+	for (Bot* bot : m_bots)
+	{
+		if (bot == nullptr || bot->m_kickPending)
+			continue;
+
+		if (bot->m_stayTime <= 0.0f)
+			bot->m_stayTime = now + CRandomFloat(m_stayMin, m_stayMax);
+
+		if (bots - pendingKicks > capacity || (bot->m_stayTime <= now &&
+			(!bot->m_isAlive || g_roundEnded || now >= bot->m_stayTime + 10.0f)))
+		{
+			if (departure == nullptr || bot->m_stayTime < departure->m_stayTime)
+				departure = bot;
+		}
+	}
+
+	if (departure != nullptr && now >= m_nextDeparture)
+	{
+		departure->Kick(false);
+		m_nextDeparture = now + (bots - pendingKicks > capacity ? 0.25f : CRandomFloat(2.0f, 5.0f));
+		return;
+	}
+
+	if (now < m_nextJoin || bots + m_creationTab.GetElementNumber() >= desired ||
+		(g_numWaypoints <= 0 && !CanUseWaypointFreeNavigation()))
 		return;
 
-	// we have reconnecting bots...
-	if (ebot_save_bot_names.GetBool() && !m_savedBotNames.IsEmpty())
-		AddBot((char*)m_savedBotNames.Pop(), -1, -1, -1, -1);
+	const bool reuseName = ebot_save_bot_names.GetBool() && !m_savedBotNames.IsEmpty();
+	const String name = reuseName ? m_savedBotNames.Last() : String("");
+	if (QueueBot(name, -1, -1, -1, -1, true) && reuseName)
+		m_savedBotNames.PopNoReturn();
 
-	if (m_randomJoinTime > engine->GetTime())
-		return;
-
-	// add one more
-	if (crandomint(1, GetHumansNum()) <= 2);
-		g_botManager->AddRandom();
-
-	g_botManager->AddRandom();
-
-	if (ebot_stay_min.GetFloat() > ebot_stay_max.GetFloat())
-		ebot_stay_min.SetFloat(ebot_stay_max.GetFloat());
-
-	const float min = ebot_stay_min.GetFloat() * 2.0f;
-	float max = ebot_stay_max.GetFloat() * 0.5f;
-
-	if (min > max)
-		max = min * 1.5f;
-
-	m_randomJoinTime = engine->GetTime() + crandomfloat(min, max);
+	m_nextJoin = now + CRandomFloat(4.0f, 12.0f);
 }
 
 void BotControl::Think(void)
 {
-	g_botManager->DoJoinQuitStuff();
+	if (m_frameBot != nullptr)
+		return;
 
-	for (const auto& bot : m_bots)
+	DoJoinQuitStuff();
+	const bool noGraph = g_numWaypoints <= 0;
+	if (noGraph && !CanUseWaypointFreeNavigation())
 	{
+		for (auto* bot : m_bots)
+		{
+			if (bot != nullptr && bot->m_localNavigation.active)
+			{
+				bot->ResetLocalNavigation();
+				bot->m_localNavigation.active = false;
+			}
+		}
+		return;
+	}
+
+	BeginLocalNavigationUpdate();
+	const int slots = ARRAYSIZE_HLSDK(m_bots);
+	const int start = noGraph ? m_localUpdateStart : 0;
+	if (noGraph)
+		m_localUpdateStart = (start + 1) % slots;
+
+	for (int offset = 0; offset < slots; ++offset)
+	{
+		const int slot = (start + offset) % slots;
+		Bot* bot = m_bots[slot];
 		if (bot == nullptr)
 			continue;
+		if (GetIndex(bot->GetEntity()) != slot)
+		{
+			Free(slot);
+			continue;
+		}
+		if (bot->m_kickPending)
+			continue;
 
+		m_frameBot = bot;
 		if (bot->m_thinkDelay < engine->GetTime())
+		{
 			bot->Think();
+			if (m_bots[slot] == bot)
+				bot->m_thinkDelay = engine->GetTime() + 0.1f;
+		}
 
-		bot->FacePosition();
-		bot->RunPlayer();
+		if (m_bots[slot] == bot && GetIndex(bot->GetEntity()) == slot)
+			bot->FacePosition();
+		if (m_bots[slot] == bot && GetIndex(bot->GetEntity()) == slot)
+			bot->RunPlayer();
+		m_frameBot = nullptr;
+		m_retiredFrameBot.reset();
 	}
 }
 
 // this function putting bot creation process to queue to prevent engine crashes
-void BotControl::AddBot(const String& name, const int skill, const int personality, const int team, const int member)
+void BotControl::AddBot(const String& name, int skill, int personality, int team, int member)
+{
+	if (QueueBot(name, skill, personality, team, member))
+	{
+		const int requested = GetBotsNum() + m_creationTab.GetElementNumber();
+		if (requested > ebot_quota.GetInt())
+			ebot_quota.SetInt(requested);
+	}
+}
+
+bool BotControl::QueueBot(const String& name, int skill, int personality, int team, int member, bool scheduled)
 {
 	CreateItem queueID;
 
@@ -315,14 +460,10 @@ void BotControl::AddBot(const String& name, const int skill, const int personali
 	queueID.personality = personality;
 	queueID.team = team;
 	queueID.member = member;
+	queueID.scheduled = scheduled;
 
 	// put to queue
-	m_creationTab.Push(queueID);
-
-	// keep quota number up to date
-	const int value = GetBotsNum() + 1;
-	if (value > ebot_quota.GetInt())
-		ebot_quota.SetInt(value);
+	return m_creationTab.Push(queueID);
 }
 
 void BotControl::CheckBotNum(void)
@@ -339,80 +480,67 @@ void BotControl::CheckBotNum(void)
 	}
 }
 
-int BotControl::AddBotAPI(const String& name, const int skill, const int team)
-{
-	const int botNum = GetBotsNum();
-	if (botNum + 1 > ebot_quota.GetInt())
-		ebot_quota.SetInt(botNum + 1);
-
-	const int resultOfCall = CreateBot(name, skill, -1, team, -1);
-
-	// check the result of creation
-	if (resultOfCall == -1)
-	{
-		m_creationTab.Destroy(); // something wrong with waypoints, reset tab of creation
-		ebot_quota.SetInt(0); // reset quota
-		ChartPrint("[E-BOT] You can input [ebot sgdwp on] make the new waypoints!!");
-	}
-	else if (resultOfCall == -2)
-	{
-		m_creationTab.Destroy(); // maximum players reached, so set quota to maximum players
-		ebot_quota.SetInt(botNum);
-	}
-
-	m_maintainTime = engine->GetTime() + 0.2f;
-	return resultOfCall;
-}
-
 // this function keeps number of bots up to date, and don't allow to maintain bot creation
 // while creation process in process.
 void BotControl::MaintainBotQuota(void)
 {
-	if (!m_creationTab.IsEmpty() && m_maintainTime < engine->GetTime())
+	const bool randomMode = ebot_random_join_quit.GetBool();
+	if (g_numWaypoints <= 0 && !CanUseWaypointFreeNavigation())
+		return;
+
+	const float now = engine->GetTime();
+	const float configuredDelay = ebot_join_delay.GetFloat();
+	const float joinDelay = std::isfinite(configuredDelay) && configuredDelay >= 0.0f ? configuredDelay : 0.25f;
+	if (!m_creationTab.IsEmpty() && m_maintainTime < now &&
+		(m_lastBotJoin < 0.0f || now - m_lastBotJoin >= joinDelay))
 	{
-		CreateItem last = m_creationTab.Pop();
-		const int resultOfCall = CreateBot(last.name, last.skill, last.personality, last.team, last.member);
-
-		// check the result of creation
-		if (resultOfCall == -1)
+		const int capacity = engine->GetMaxClients() - GetHumansNum() - (ebot_autovacate.GetBool() ? 1 : 0);
+		const int bots = GetBotsNum();
+		for (int i = m_creationTab.GetElementNumber() - 1; i >= 0 && bots < capacity; --i)
 		{
-			m_creationTab.Destroy(); // something wrong with waypoints, reset tab of creation
-			ebot_quota.SetInt(0); // reset quota
-			
-			ChartPrint("[E-BOT] You can input [ebot sgdwp on] make the new waypoints.");
+			const CreateItem& next = m_creationTab[i];
+			if (next.scheduled && (!randomMode || bots >= ebot_quota.GetInt()))
+				continue;
+			if (CreateBot(next.name, next.skill, next.personality, next.team, next.member, next.scheduled) >= 0)
+			{
+				m_lastBotJoin = now;
+				m_creationTab.RemoveAt(i);
+			}
+			break;
 		}
-		else if (resultOfCall == -2)
-		{
-			m_creationTab.Destroy(); // maximum players reached, so set quota to maximum players
-			ebot_quota.SetInt(GetBotsNum());
-		}
-
-		m_maintainTime = engine->GetTime() + 0.25f;
+		m_maintainTime = AddTime(0.25f);
 	}
 
-	if (ebot_random_join_quit.GetBool())
+	if (randomMode)
 		return;
 
 	g_botManager->CheckBotNum();
 	if (m_maintainTime < engine->GetTime())
 	{
-		const int maxClients = engine->GetMaxClients() - ebot_keep_slots.GetInt();
 		const int botNumber = GetBotsNum();
-
-		if (botNumber > ebot_quota.GetInt())
+		const int maxClients = engine->GetMaxClients();
+		const int capacity = cmax(0, maxClients - GetHumansNum() - (ebot_autovacate.GetBool() ? 1 : 0));
+		const int desiredBotCount = cclamp(ebot_quota.GetInt(), 0, capacity);
+		
+		if (botNumber > desiredBotCount)
 		{
-			RemoveRandom();
-			m_maintainTime = engine->GetTime() + 0.16f;
+			RemoveRandom(false);
+			m_maintainTime = AddTime(0.25f);
 		}
-		else if (botNumber < maxClients && botNumber < ebot_quota.GetInt())
+		else if (botNumber < desiredBotCount && botNumber < maxClients)
 		{
-			AddRandom();
-			m_maintainTime = engine->GetTime() + 0.16f;
+			if (m_creationTab.IsEmpty())
+				AddRandom();
+			m_maintainTime = AddTime(0.25f);
 		}
 		else
-			m_maintainTime = engine->GetTime() + 1.0f;
+		{
+			m_maintainTime = AddTime(1.0f);
 
-		// check valid range of quota
+			if (ebot_save_bot_names.GetBool() && !m_savedBotNames.IsEmpty()) // clear the saved names when quota balancing ended
+				m_savedBotNames.Destroy();
+		}
+
 		if (ebot_quota.GetInt() > maxClients)
 			ebot_quota.SetInt(maxClients);
 		else if (ebot_quota.GetInt() < 0)
@@ -422,21 +550,62 @@ void BotControl::MaintainBotQuota(void)
 
 void BotControl::InitQuota(void)
 {
-	m_maintainTime = engine->GetTime() + 2.0f;
+	m_maintainTime = AddTime(2.0f);
+	m_lastBotJoin = -1.0f;
+	m_localUpdateStart = 0;
+	BeginLocalNavigationUpdate(true);
+	m_randomPopulationActive = false;
+	for (Bot* bot : m_bots)
+	{
+		if (bot != nullptr)
+			bot->m_stayTime = 0.0f;
+	}
 	m_creationTab.Destroy();
 	int i;
 	for (i = 0; i < entityNum; i++)
 		SetEntityActionData(i);
 }
 
-// this function fill server with bots, with specified team & personality
-void BotControl::FillServer(int selection, const int personality, const int skill, const int numToAdd)
+void BotControl::InvalidateWaypointRoutes(void)
 {
-	const int maxClients = engine->GetMaxClients();
-	const int getHumansNum = GetHumansNum();
-	const int getBotsNum = GetBotsNum();
+	g_pathTimer = 0.0f;
+	for (int& index : g_entityWpIndex)
+		index = -1;
+	for (auto& client : g_clients)
+	{
+		client.wpIndex = client.wpIndex2 = -1;
+		client.getWPTime = 0.0f;
+		client.getWpOrigin = nullvec;
+	}
 
-	if (getBotsNum >= maxClients - getHumansNum)
+	for (Bot* bot : m_bots)
+	{
+		if (bot == nullptr)
+			continue;
+
+		bot->DeleteSearchNodes();
+		bot->ResetTasks();
+		bot->m_currentWaypointIndex = bot->m_cachedWaypointIndex = bot->m_prevWptIndex = -1;
+		bot->m_chosenGoalIndex = bot->m_prevGoalIndex = bot->m_loosedBombWptIndex = -1;
+		bot->m_travelStartIndex = bot->m_zhCampPointIndex = bot->m_myMeshWaypoint = bot->m_blindCampPoint = -1;
+		bot->m_waypoint = Path{};
+		for (int16& index : bot->m_waypoint.index)
+			index = -1;
+		bot->m_waypointFlags = bot->m_currentTravelFlags = 0;
+		bot->m_enemyReachableTimer = 0.0f;
+		bot->m_isEnemyReachable = false;
+		bot->m_destOrigin = bot->m_waypointOrigin = bot->pev->origin;
+		bot->m_moveSpeed = bot->m_strafeSpeed = 0.0f;
+	}
+}
+
+// this function fill server with bots, with specified team & personality
+void BotControl::FillServer(int selection, int personality, int skill, int numToAdd)
+{
+	const int capacity = engine->GetMaxClients() - GetHumansNum() - (ebot_autovacate.GetBool() ? 1 : 0);
+	const int freeSlots = capacity - GetBotsNum() - m_creationTab.GetElementNumber();
+	const int toAdd = numToAdd == -1 ? freeSlots : cmin(numToAdd, freeSlots);
+	if (toAdd <= 0)
 		return;
 
 	if (selection == 1 || selection == 2)
@@ -447,7 +616,7 @@ void BotControl::FillServer(int selection, const int personality, const int skil
 	else
 		selection = 5;
 
-	const char teamDescs[6][12] =
+	char teamDescs[6][12] =
 	{
 	   "",
 	   {"Terrorists"},
@@ -457,33 +626,29 @@ void BotControl::FillServer(int selection, const int personality, const int skil
 	   {"Random"},
 	};
 
-	const int toAdd = numToAdd == -1 ? maxClients - (getHumansNum + getBotsNum) : numToAdd;
-
-	int i;
-	for (i = 0; i <= toAdd; i++)
+	for (int i = 0; i < toAdd; ++i)
 	{
 		// since we got constant skill from menu (since creation process call automatic), we need to manually
 		// randomize skill here, on given skill there.
 		int randomizedSkill = 0;
 
 		if (skill >= 0 && skill <= 20)
-			randomizedSkill = crandomint(0, 20);
+			randomizedSkill = CRandomInt(0, 20);
 		else if (skill >= 20 && skill <= 40)
-			randomizedSkill = crandomint(20, 40);
+			randomizedSkill = CRandomInt(20, 40);
 		else if (skill >= 40 && skill <= 60)
-			randomizedSkill = crandomint(40, 60);
+			randomizedSkill = CRandomInt(40, 60);
 		else if (skill >= 60 && skill <= 80)
-			randomizedSkill = crandomint(60, 80);
+			randomizedSkill = CRandomInt(60, 80);
 		else if (skill >= 80 && skill <= 99)
-			randomizedSkill = crandomint(80, 99);
+			randomizedSkill = CRandomInt(80, 99);
 		else if (skill == 100)
 			randomizedSkill = skill;
 
 		AddBot("", randomizedSkill, personality, selection, -1);
 	}
 
-	ebot_quota.SetInt(toAdd);
-	CenterPrint("Filling the server with %s ebots", &teamDescs[selection][0]);
+	CenterPrint("Filling the server with %s e-bots", &teamDescs[selection][0]);
 }
 
 // this function drops all bot clients from server (this function removes only ebots)
@@ -509,7 +674,7 @@ void BotControl::RemoveAll(void)
 }
 
 // this function remove random bot from specified team (if removeAll value = 1 then removes all players from team)
-void BotControl::RemoveFromTeam(const Team team, const bool removeAll)
+void BotControl::RemoveFromTeam(Team team, bool removeAll)
 {
 	for (const auto& bot : m_bots)
 	{
@@ -523,31 +688,32 @@ void BotControl::RemoveFromTeam(const Team team, const bool removeAll)
 	}
 }
 
-void BotControl::RemoveMenu(edict_t* ent, const int selection)
+void BotControl::RemoveMenu(edict_t* ent, int selection)
 {
 	if ((selection > 4) || (selection < 1))
 		return;
 
-	char tempBuffer[1024], buffer[1024];
-	cmemset(tempBuffer, 0, sizeof(tempBuffer));
-	cmemset(buffer, 0, sizeof(buffer));
+	char tempBuffer[1024], buffer[1024]{};
 
-	int i;
+	const int firstSlot = (selection - 1) * 8;
 	int validSlots = (selection == 4) ? (1 << 9) : ((1 << 8) | (1 << 9));
-	for (i = ((selection - 1) * 8); i < selection * 8; ++i)
+	for (int i = firstSlot; i < selection * 8; ++i)
 	{
+		const size_t offset = cstrlen(buffer);
+		const int row = i - firstSlot + 1;
 		if ((m_bots[i] != nullptr) && !FNullEnt(m_bots[i]->GetEntity()))
 		{
-			validSlots |= 1 << (i - ((selection - 1) * 8));
-			sprintf(buffer, "%s %1.1d. %s%s\n", buffer, i - ((selection - 1) * 8) + 1, GetEntityName(m_bots[i]->GetEntity()), GetTeam(m_bots[i]->GetEntity()) == TEAM_COUNTER ? " \\y(CT)\\w" : " \\r(T)\\w");
+			validSlots |= 1 << (row - 1);
+			edict_t* bot = m_bots[i]->GetEntity();
+			snprintf(buffer + offset, sizeof(buffer) - offset, " %d. %.32s%s\n", row, GetEntityName(bot), GetTeam(bot) == TEAM_COUNTER ? " \\y(CT)\\w" : " \\r(T)\\w");
 		}
 		else if (!FNullEnt(g_clients[i].ent))
-			sprintf(buffer, "%s %1.1d.\\d %s (Not E-BOT) \\w\n", buffer, i - ((selection - 1) * 8) + 1, GetEntityName(g_clients[i].ent));
+			snprintf(buffer + offset, sizeof(buffer) - offset, " %d.\\d %.32s (Not E-BOT) \\w\n", row, GetEntityName(g_clients[i].ent));
 		else
-			sprintf(buffer, "%s %1.1d.\\d Null \\w\n", buffer, i - ((selection - 1) * 8) + 1);
+			snprintf(buffer + offset, sizeof(buffer) - offset, " %d.\\d Null \\w\n", row);
 	}
 
-	sprintf(tempBuffer, "\\yE-BOT Remove Menu (%d/4):\\w\n\n%s\n%s 0. Back", selection, buffer, (selection == 4) ? "" : " 9. More...\n");
+	snprintf(tempBuffer, sizeof(tempBuffer), "\\yE-BOT Remove Menu (%d/4):\\w\n\n%s\n%s 0. Back", selection, buffer, (selection == 4) ? "" : " 9. More...\n");
 
 	switch (selection)
 	{
@@ -582,7 +748,7 @@ void BotControl::RemoveMenu(edict_t* ent, const int selection)
 }
 
 // this function kills all bots on server (only this dll controlled bots)
-void BotControl::KillAll(const int team)
+void BotControl::KillAll(int team)
 {
 	for (const auto& bot : m_bots)
 	{
@@ -599,16 +765,17 @@ void BotControl::KillAll(const int team)
 }
 
 // this function removes random bot from server (only ebots)
-void BotControl::RemoveRandom(void)
+void BotControl::RemoveRandom(bool adjustQuota)
 {
-	for (const auto& bot : m_bots)
+	Bot* candidates[ARRAYSIZE_HLSDK(m_bots)];
+	int count = 0;
+	for (Bot* bot : m_bots)
 	{
-		if (bot != nullptr)  // is this slot used?
-		{
-			bot->Kick();
-			break;
-		}
+		if (bot != nullptr && !bot->m_kickPending)
+			candidates[count++] = bot;
 	}
+	if (count > 0)
+		candidates[CRandomInt(0, count - 1)]->Kick(adjustQuota);
 }
 
 // this function sets bots weapon mode
@@ -709,7 +876,7 @@ int BotControl::GetHumansNum(void)
 }
 
 // this function returns bot with highest frag
-Bot* BotControl::GetHighestSkillBot(const int team)
+Bot* BotControl::GetHighestSkillBot(int team)
 {
 	Bot* highFragBot = nullptr;
 
@@ -735,7 +902,7 @@ Bot* BotControl::GetHighestSkillBot(const int team)
 // this function decides is players on specified team is able to buy primary weapons by calculating players
 // that have not enough money to buy primary (with economics), and if this result higher 80%, player is can't
 // buy primary weapons.
-void BotControl::CheckTeamEconomics(const int team)
+void BotControl::CheckTeamEconomics(int team)
 {
 	if (GetGameMode() != MODE_BASE)
 	{
@@ -783,38 +950,50 @@ void BotControl::Free(void)
 		if (bot == nullptr)
 			continue;
 
-		if (ebot_save_bot_names.GetBool())
-			m_savedBotNames.Push(STRING(bot->GetEntity()->v.netname));
+		edict_t* entity = bot->GetEntity();
+		if (ebot_save_bot_names.GetBool() && entity != nullptr && !entity->free &&
+			entity->serialnumber == bot->m_edictSerial)
+			m_savedBotNames.Push(STRING(entity->v.netname));
 
-		delete bot;
+		Bot* retired = bot;
 		bot = nullptr;
+		RetireBot(retired);
 	}
 }
 
 // this function frees one bot selected by index (used on bot disconnect)
 void BotControl::Free(const int index)
 {
-	if (index < 0 || index > 32)
+	if (index < 0 || index >= ARRAYSIZE_HLSDK(m_bots) || m_bots[index] == nullptr)
 		return;
 
-	if (m_bots[index] == nullptr)
-		return;
+	Bot* bot = m_bots[index];
+	edict_t* entity = bot->GetEntity();
+	if (bot->m_saveNameOnDisconnect && entity != nullptr && !entity->free && entity->serialnumber == bot->m_edictSerial)
+		m_savedBotNames.Push(GetEntityName(entity));
 
-	delete m_bots[index];
 	m_bots[index] = nullptr;
+	RetireBot(bot);
+}
+
+void BotControl::RetireBot(Bot* bot)
+{
+	g_netMsg->ForgetBot(bot);
+	if (bot == m_frameBot)
+		m_retiredFrameBot.reset(bot);
+	else
+		delete bot;
 }
 
 // this function controls the bot entity
-Bot::Bot(edict_t* bot, const int skill, const int personality, const int team, const int member)
+Bot::Bot(edict_t* bot, int skill, int personality, int team, int member)
 {
 	if (bot == nullptr)
 		return;
 
-	char rejectReason[128];
+	char rejectReason[128]{};
 	const int clientIndex = ENTINDEX(bot);
-
-	cmemset(reinterpret_cast<void*>(this), 0, sizeof(*this));
-
+	m_edictSerial = bot->serialnumber;
 	pev = &bot->v;
 
 	if (bot->pvPrivateData != nullptr)
@@ -832,11 +1011,14 @@ Bot::Bot(edict_t* bot, const int skill, const int personality, const int team, c
 
 	if (g_gameVersion == HALFLIFE)
 	{
-		char c_topcolor[4], c_bottomcolor[4], c_model[32];
-		sprintf(c_topcolor, "%d", crandomint(0, 255));
-		sprintf(c_bottomcolor, "%d", crandomint(0, 255));
-		Array <String> models = String("barney,gina,gman,gordon,helmet,hgrunt,recon,robo,scientist,zombie").Split(",");
-		sprintf(c_model, "%s", models[crandomint(0, models.GetElementNumber() - 1)].GetBuffer());
+		char c_topcolor[4], c_bottomcolor[4];
+		sprintf(c_topcolor, "%d", CRandomInt(0, 255));
+		sprintf(c_bottomcolor, "%d", CRandomInt(0, 255));
+		static const char* const models[] = {
+			"barney", "gina", "gman", "gordon", "helmet", "hgrunt", "recon", "robo", "scientist", "zombie"
+		};
+		char c_model[32];
+		snprintf(c_model, sizeof(c_model), "%s", models[CRandomInt(0, ARRAYSIZE_HLSDK(models) - 1)]);
 		SET_CLIENT_KEYVALUE(clientIndex, buffer, "topcolor", c_topcolor);
 		SET_CLIENT_KEYVALUE(clientIndex, buffer, "bottomcolor", c_bottomcolor);
 		SET_CLIENT_KEYVALUE(clientIndex, buffer, "model", c_model);
@@ -848,46 +1030,52 @@ Bot::Bot(edict_t* bot, const int skill, const int personality, const int team, c
 		SET_CLIENT_KEYVALUE(clientIndex, buffer, "_cl_autowepswitch", "0");
 	}
 
-	if (!ebot_ping.GetBool())
+	if (g_gameVersion != CSVER_VERYOLD && !ebot_ping.GetBool())
 		SET_CLIENT_KEYVALUE(clientIndex, buffer, "*bot", "1");
 
-	rejectReason[0] = 0; // reset the reject reason template string
-	MDLL_ClientConnect(bot, "E-BOT", FormatBuffer("%d.%d.%d.%d", crandomint(1, 255), crandomint(1, 255), crandomint(1, 255), crandomint(1, 255)), rejectReason);
+	char fakeAddress[16];
+	snprintf(fakeAddress, sizeof(fakeAddress), "%d.%d.%d.%d", CRandomInt(1, 255), CRandomInt(1, 255), CRandomInt(1, 255), CRandomInt(1, 255));
+	const bool accepted = MDLL_ClientConnect(bot, "E-BOT", fakeAddress, rejectReason) != 0;
+	rejectReason[sizeof(rejectReason) - 1] = '\0';
+	if (!accepted || !IsNullString(rejectReason))
+	{
+		AddLogEntry(LOG_WARNING, "Server refused '%s' connection (%s)", GetEntityName(bot), rejectReason);
+		return;
+	}
+	if (bot->free || bot->serialnumber != m_edictSerial)
+		return;
 
 	// should be set after client connect
 	if (ebot_display_avatar.GetBool() && !g_botManager->m_avatars.IsEmpty())
-		SET_CLIENT_KEYVALUE(clientIndex, buffer, "*sid", g_botManager->m_avatars.Random());
-
-	if (!IsNullString(rejectReason))
-	{
-		AddLogEntry(LOG_WARNING, "Server refused '%s' connection (%s)", GetEntityName(bot), rejectReason);
-		ServerCommand("kick \"%s\"", GetEntityName(bot)); // kick the bot player if the server refused it
-		bot->v.flags |= FL_KILLME;
-	}
+		SET_CLIENT_KEYVALUE(clientIndex, buffer, "*sid", g_botManager->m_avatars.GetRandomElement());
 
 	MDLL_ClientPutInServer(bot);
-
-	if (ebot_show_as_fakeclient.GetBool())
-		bot->v.flags |= FL_FAKECLIENT;
+	if (bot->free || bot->serialnumber != m_edictSerial)
+		return;
+	m_clientAccepted = true;
 
 	// initialize all the variables for this bot...
-	m_notStarted = true; // hasn't joined game yet
+	m_notStarted = true;  // hasn't joined game yet
 	m_difficulty = ebot_difficulty.GetInt(); // set difficulty
-	m_basePingLevel = crandomint(11, 111);
+	m_basePingLevel = CRandomInt(11, 111);
 
 	m_startAction = CMENU_IDLE;
 	m_moneyAmount = 0;
+	m_logotypeIndex = CRandomInt(0, 5);
 
 	// initialize msec value
 	m_msecInterval = engine->GetTime();
+	m_msecVal = g_pGlobals->frametime * 1000.0f;
 
 	// assign how talkative this bot will be
-	m_sayTextBuffer.chatDelay = crandomfloat(3.0f, 9.0f);
-	m_sayTextBuffer.chatProbability = crandomint(10, 90);
+	m_sayTextBuffer.chatDelay = CRandomFloat(3.8f, 10.0f);
+	m_sayTextBuffer.chatProbability = CRandomInt(1, 100);
 
 	m_isAlive = false;
+	m_stayTime = 0.0f;
 	m_skill = skill;
-	m_weaponBurstMode = BURST_DISABLED;
+	m_glockBurstMode = BURST_DISABLED;
+	m_famasBurstMode = BURST_DISABLED;
 
 	m_lastThinkTime = engine->GetTime();
 	m_frameInterval = engine->GetTime();
@@ -895,33 +1083,29 @@ Bot::Bot(edict_t* bot, const int skill, const int personality, const int team, c
 	switch (personality)
 	{
 	case 1:
-	{
 		m_personality = PERSONALITY_RUSHER;
-		m_baseAgressionLevel = crandomfloat(0.8f, 1.2f);
-		m_baseFearLevel = crandomfloat(0.0f, 0.5f);
+		m_baseAgressionLevel = CRandomFloat(0.8f, 1.2f);
+		m_baseFearLevel = CRandomFloat(0.0f, 0.5f);
 		break;
-	}
+
 	case 2:
-	{
 		m_personality = PERSONALITY_CAREFUL;
-		m_baseAgressionLevel = crandomfloat(0.0f, 0.3f);
-		m_baseFearLevel = crandomfloat(0.75f, 1.0f);
+		m_baseAgressionLevel = CRandomFloat(0.0f, 0.3f);
+		m_baseFearLevel = CRandomFloat(0.75f, 1.0f);
 		break;
-	}
+
 	default:
-	{
 		m_personality = PERSONALITY_NORMAL;
-		m_baseAgressionLevel = crandomfloat(0.4f, 0.8f);
-		m_baseFearLevel = crandomfloat(0.4f, 0.8f);
+		m_baseAgressionLevel = CRandomFloat(0.4f, 0.8f);
+		m_baseFearLevel = CRandomFloat(0.4f, 0.8f);
 		break;
-	}
 	}
 
 	cmemset(&m_ammoInClip, 0, sizeof(m_ammoInClip));
 	cmemset(&m_ammo, 0, sizeof(m_ammo));
 
 	m_currentWeapon = 0; // current weapon is not assigned at start
-	m_voicePitch = crandomint(80, 120); // assign voice pitch
+	m_voicePitch = CRandomInt(80, 120); // assign voice pitch
 
 	m_agressionLevel = m_baseAgressionLevel;
 	m_fearLevel = m_baseFearLevel;
@@ -932,7 +1116,7 @@ Bot::Bot(edict_t* bot, const int skill, const int personality, const int team, c
 	m_pushMessageIndex = 0;
 
 	// init path
-	m_navNode.Init(cmax(128, (g_numWaypoints / 2) + 32));
+	m_navNode.Init(g_numWaypoints + 64);
 
 	// assign team and class
 	m_wantedTeam = team;
@@ -943,50 +1127,29 @@ Bot::Bot(edict_t* bot, const int skill, const int personality, const int team, c
 
 Bot::~Bot(void)
 {
-	SwitchChatterIcon(false);
+	// SwitchChatterIcon (false); // crash on CTRL+C'ing win32 console hlds
 	DeleteSearchNodes();
 	ResetTasks();
 
-	const char* name = GetEntityName(GetEntity());
-	if (IsNullString(name))
-		return;
-
-	char botName[64];
-	uint16_t i;
-	for (i = 0; i < g_botNames.Size(); i++)
-	{
-		if (cstrcmp(botName, name) == 0)
-		{
-			g_botNames[i].isUsed = false;
-			break;
-		}
-
-		sprintf(botName, "[E-BOT] %s", (char*)g_botNames[i].name);
-		if (cstrcmp(g_botNames[i].name, name) == 0)
-		{
-			g_botNames[i].isUsed = false;
-			break;
-		}
-
-		sprintf(botName, "[E-BOT] %s (%i)", (char*)g_botNames[i].name, m_skill);
-		if (cstrcmp(g_botNames[i].name, name) == 0)
-		{
-			g_botNames[i].isUsed = false;
-			break;
-		}
-	}
+	if (m_registeredNameIndex >= 0 && m_registeredNameIndex < g_botNames.GetElementNumber())
+		g_botNames[m_registeredNameIndex].isUsed = false;
 }
 
 // this function initializes a bot after creation & at the start of each round
 void Bot::NewRound(void)
 {
-	if (ebot_random_join_quit.GetBool() && m_stayTime > 1.0f && m_stayTime < engine->GetTime())
-	{
-		Kick();
-		return;
-	}
+	if (m_localNavigation.active)
+		ResetLocalNavigation();
 
-	m_numSpawns++;
+	if (ebot_always_use_2d.GetBool())
+		m_2dH = true;
+	else
+		m_2dH = static_cast<bool>(CRandomInt(0, 1));
+
+	if (ebot_heuristic_type.GetInt() >= 1 && ebot_heuristic_type.GetInt() <= 4)
+		m_heuristic = ebot_heuristic_type.GetInt();
+	else
+		m_heuristic = CRandomInt(1, 4);
 
 	// delete all allocated path nodes
 	DeleteSearchNodes();
@@ -1002,6 +1165,9 @@ void Bot::NewRound(void)
 	m_myMeshWaypoint = -1;
 	m_loosedBombWptIndex = -1;
 
+	m_duckDefuse = false;
+	m_duckDefuseCheckTime = 0.0f;
+
 	m_prevWptIndex = -1;
 
 	m_navTimeset = engine->GetTime();
@@ -1015,8 +1181,9 @@ void Bot::NewRound(void)
 	m_hasProgressBar = false;
 	m_canChooseAimDirection = true;
 
+	m_timeTeamOrder = 0.0f;
 	m_askCheckTime = 0.0f;
-	m_minSpeed = pev->maxspeed;
+	m_minSpeed = 260.0f;
 	m_prevSpeed = 0.0f;
 	m_prevOrigin = Vector(9999.0f, 9999.0f, 9999.0f);
 	m_prevTime = engine->GetTime();
@@ -1047,11 +1214,15 @@ void Bot::NewRound(void)
 	m_seeEnemyTime = 0.0f;
 	m_oldCombatDesire = 0.0f;
 
+	m_lastDamageType = -1;
 	m_voteMap = 0;
 	m_aimFlags = 0;
 
 	m_position = nullvec;
 	m_campposition = nullvec;
+
+	m_idealReactionTime = g_skillTab[m_skill / 20].minSurpriseTime;
+	m_actualReactionTime = g_skillTab[m_skill / 20].minSurpriseTime;
 
 	m_targetEntity = nullptr;
 	m_followWaitTime = 0.0f;
@@ -1063,6 +1234,7 @@ void Bot::NewRound(void)
 	m_reloadState = RSTATE_NONE;
 
 	m_reloadCheckTime = 0.0f;
+	m_shootTime = engine->GetTime();
 	m_playerTargetTime = engine->GetTime();
 	m_firePause = 0.0f;
 
@@ -1081,6 +1253,7 @@ void Bot::NewRound(void)
 
 	m_damageTime = 0.0f;
 	m_zhCampPointIndex = -1;
+	m_checkCampPointTime = 0.0f;
 
 	if (!IsAlive(GetEntity())) // if bot died, clear all weapon stuff and force buying again
 	{
@@ -1089,7 +1262,7 @@ void Bot::NewRound(void)
 		m_currentWeapon = 0;
 	}
 
-	m_nextBuyTime = engine->GetTime() + crandomfloat(0.6f, 1.2f);
+	m_nextBuyTime = AddTime(CRandomFloat(0.6f, 1.2f));
 	m_inBombZone = false;
 
 	m_shieldCheckTime = 0.0f;
@@ -1106,13 +1279,18 @@ void Bot::NewRound(void)
 	m_radioOrder = 0;
 	m_defendedBomb = false;
 
-	m_timeLogoSpray = engine->GetTime() + crandomfloat(0.5f, 2.0f);
+	m_timeLogoSpray = AddTime(CRandomFloat(0.5f, 2.0f));
 	m_spawnTime = engine->GetTime();
 	m_lastChatTime = engine->GetTime();
 	pev->button = 0;
 
 	m_timeCamping = 0;
-	m_nextCampDirTime = 0.0f;
+	m_campDirection = 0;
+	m_nextCampDirTime = 0;
+	m_campButtons = 0;
+
+	m_soundUpdateTime = 0.0f;
+	m_heardSoundTime = engine->GetTime() - 8.0f;
 
 	// clear its message queue
 	for (auto& message : m_messageQueue)
@@ -1122,27 +1300,28 @@ void Bot::NewRound(void)
 	m_pushMessageIndex = 0;
 	
 	SetEntityWaypoint(GetEntity(), -2);
-	PushTask(TASK_NORMAL, TASKPRI_NORMAL, -1, 1.0f, true);
 
 	// and put buying into its message queue
 	if (g_gameVersion == HALFLIFE)
 	{
-		m_inBuyZone = false;
 		m_buyState = 7;
 		m_buyingFinished = true;
 		m_startAction = CMENU_IDLE;
 	}
 	else
 	{
-		// we always spawn in buyzone in cs
-		m_inBuyZone = true;
 		m_buyingFinished = false;
 		m_buyState = 0;
 		PushMessageQueue(CMENU_BUY);
 	}
 
+	PushTask(TASK_NORMAL, TASKPRI_NORMAL, -1, 1.0f, true);
+
+	// hear range based on difficulty
+	m_maxhearrange = float(m_skill * CRandomFloat(7.0f, 15.0f));
 	m_moveSpeed = pev->maxspeed;
-	m_tempstrafeSpeed = crandomint(1, 2) == 1 ? pev->maxspeed : -pev->maxspeed;
+
+	m_tempstrafeSpeed = CRandomInt(1, 2) == 1 ? pev->maxspeed : -pev->maxspeed;
 }
 
 // this function kills a bot (not just using ClientKill, but like the CSBot does)
@@ -1163,32 +1342,41 @@ void Bot::Kill(void)
 	(*g_engfuncs.pfnSetOrigin) (hurtEntity, Vector(-4000.0f, -4000.0f, -4000.0f));
 
 	KeyValueData kv;
-	kv.szClassName = const_cast<char*>(g_weaponDefs[m_currentWeapon].className);
+	kv.szClassName = const_cast <char*> (g_weaponDefs[m_currentWeapon].className);
 	kv.szKeyName = "damagetype";
 	kv.szValue = FormatBuffer("%d", (1 << 4));
 	kv.fHandled = false;
 
 	MDLL_KeyValue(hurtEntity, &kv);
+
 	MDLL_Spawn(hurtEntity);
 	MDLL_Touch(hurtEntity, GetEntity());
 
 	(*g_engfuncs.pfnRemoveEntity) (hurtEntity);
 }
 
-void Bot::Kick(void)
+void Bot::Kick(bool adjustQuota)
 {
+	if (m_kickPending)
+		return;
+
 	const char* myName = GetEntityName(GetEntity());
 	if (IsNullString(myName))
 		return;
 
-	ServerCommand("kick \"%s\"", myName);
+	m_kickPending = true;
+	m_saveNameOnDisconnect = !adjustQuota && ebot_random_join_quit.GetBool() && ebot_save_bot_names.GetBool();
+	const int userId = g_engfuncs.pfnGetPlayerUserId != nullptr ? GETPLAYERUSERID(GetEntity()) : -1;
+	if (userId > 0)
+		ServerCommand("kick #%d", userId);
+	else
+		ServerCommand("kick \"%s\"", myName);
 	CenterPrint("E-Bot '%s' kicked from the server", myName);
 
-	const int botNum = g_botManager->GetBotsNum() - 1;
-	if (botNum < ebot_quota.GetInt())
-		ebot_quota.SetInt(botNum);
+	if (adjustQuota && g_botManager->GetBotsNum() - 1 < ebot_quota.GetInt())
+		ebot_quota.SetInt(g_botManager->GetBotsNum() - 1);
 
-	if (ebot_save_bot_names.GetBool() && !g_botManager->m_savedBotNames.IsEmpty())
+	if (adjustQuota && ebot_save_bot_names.GetBool() && !g_botManager->m_savedBotNames.IsEmpty())
 		g_botManager->m_savedBotNames.PopNoReturn();
 }
 
@@ -1197,7 +1385,7 @@ void Bot::StartGame(void)
 {
 	if (g_gameVersion == HALFLIFE)
 	{
-		if (crandomint(1, 5) == 1)
+		if (CRandomInt(1, 5) == 1)
 			ChatMessage(CHAT_HELLO);
 
 		m_notStarted = false;
@@ -1208,7 +1396,7 @@ void Bot::StartGame(void)
 	// check if something has assigned team to us
 	if ((m_team == TEAM_TERRORIST || m_team == TEAM_COUNTER) && IsAlive(GetEntity()))
 	{
-		if (crandomint(1, 5) == 1)
+		if (CRandomInt(1, 5) == 1)
 			ChatMessage(CHAT_HELLO);
 
 		m_notStarted = false;
@@ -1238,13 +1426,14 @@ void Bot::StartGame(void)
 
 		// select the team the bot wishes to join...
 		FakeClientCommand(GetEntity(), "menuselect %d", m_wantedTeam);
+
 		m_startAction = CMENU_IDLE; // switch back to idle
 	}
 
 	if (m_startAction == CMENU_CLASS)
 	{
 		const int maxChoice = g_gameVersion == CSVER_CZERO ? 5 : 4;
-		m_wantedClass = crandomint(1, maxChoice);
+		m_wantedClass = CRandomInt(1, maxChoice);
 
 		// select the class the bot wishes to use...
 		FakeClientCommand(GetEntity(), "menuselect %d", m_wantedClass);
@@ -1253,7 +1442,7 @@ void Bot::StartGame(void)
 		m_notStarted = false;
 
 		// check for greeting other players, since we connected
-		if (crandomint(1, 5) == 1)
+		if (CRandomInt(1, 5) == 1)
 			ChatMessage(CHAT_HELLO);
 
 		m_startAction = CMENU_IDLE; // switch back to idle
