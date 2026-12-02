@@ -5,7 +5,6 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from struct import unpack_from
-from subprocess import run
 from zipfile import ZIP_DEFLATED, ZipFile
 
 
@@ -17,7 +16,7 @@ def main():
     parser.add_argument("template", type=Path, help="Original E-BOT.LEGACY.R12.zip")
     parser.add_argument("linux", type=Path, help="Built Linux i386 plugin")
     parser.add_argument("windows", type=Path, help="Built Windows x86 plugin")
-    parser.add_argument("output", type=Path, help="Directory to write the two release archives")
+    parser.add_argument("output", type=Path, help="Directory to write the addon archive")
     args = parser.parse_args()
 
     template = args.template.read_bytes()
@@ -56,15 +55,6 @@ def main():
                 contents = original.read(entry)
             addon.writestr(entry, contents)
         addon.write("LICENSE", "ebot/LICENSE")
-
-    run(
-        [
-            "git", "archive", "--format=zip",
-            "--output", str(args.output / "updated.source.code.zip"),
-            "HEAD", "include", "project", "source", "configs", "tests", "README.md", "LICENSE",
-        ],
-        check=True,
-    )
 
 
 if __name__ == "__main__":

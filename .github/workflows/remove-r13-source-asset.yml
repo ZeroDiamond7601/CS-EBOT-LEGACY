@@ -1,0 +1,28 @@
+name: Remove the extra R13 source asset
+
+on:
+  push:
+    branches: [R13-stability]
+    paths: [.github/workflows/remove-r13-source-asset.yml]
+
+permissions: {}
+
+jobs:
+  remove:
+    if: github.repository == 'ZeroDiamond7601/CS-EBOT-LEGACY'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Remove the R13 source ZIP and its release note
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/R13")"
+          jq -e '.id == 466119650 and .tag_name == "R13"' <<< "$release" > /dev/null
+          if jq -e 'any(.assets[]; .id == 821679192 and .name == "updated.source.code.zip")' <<< "$release" > /dev/null; then
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/821679192"
+          fi
+          notes="$(jq -r '.body | split("\n") | map(select(startswith("- \u0060updated.source.code.zip\u0060") | not)) | join("\n")' <<< "$release")"
+          gh release edit R13 --repo "$GITHUB_REPOSITORY" --notes "$notes"
