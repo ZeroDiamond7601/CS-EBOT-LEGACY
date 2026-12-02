@@ -2,12 +2,6 @@
 
 E-Bot is a SyPB-based bot plugin for Counter-Strike 1.6, with support for standard play, deathmatch, and Zombie Mod. R13 carries forward the fixes and waypoint-free navigation from the fork's `R12-stability` branch. [Original Legacy R12 release](https://github.com/EfeDursun125/CS-EBOT-LEGACY/releases/tag/R12)
 
-## What changed in this fork
-
-- Hardened bot creation, disconnects, map changes, and plugin shutdown.
-- Added validation around waypoint data, entity slots, bot commands, and engine messages.
-- Added waypoint-free navigation for Zombie Mod and a configurable delay between bot joins.
-
 ## Build
 
 ### Linux (32-bit)
@@ -40,23 +34,83 @@ Restart the server and run `meta list` to verify that eBot loaded. `ebot_version
 
 ## Configuration
 
-The addon ZIP includes the full config at `ebot/ebot.cfg`. [R13 config](configs/ebot.cfg)
+The server reads `cstrike/addons/ebot/ebot.cfg`. The settings below are the values shipped with R13. The full file includes comments for each option. [Commented eBot configuration](configs/ebot.cfg)
 
-If you already have a tuned config, merge the settings you want from the examples below and remove the retired `ebot_analyze_create_camp_waypoints` setting. Leave `ebot_password` empty if you do not use password-based admin access, or set a custom password on your server.
+<details>
+<summary>Show all eBot settings</summary>
 
-- [Bot join delay](configs/ebot-join-delay.cfg) sets the spacing between joins.
-- [Waypoint-free Zombie Mod](configs/ebot-waypoint-free.cfg) enables local navigation and disables waypoint downloads and automatic analysis for testing. To apply it to one map, put the settings in `cstrike/maps/<map>_ebot.cfg`.
+```cfg
+ebot_version
+ebot_quota "10"
+ebot_join_delay "0.25"
+ebot_buy_weapons "1"
+ebot_aim_type "1"
+ebot_auto_vacate "1"
+ebot_auto_players "-1"
+ebot_difficulty "4"
+ebot_min_skill "1"
+ebot_max_skill "100"
+ebot_show_waypoints "0"
+ebot_chat "1"
+ebot_chat_percent "20"
+ebot_stop_bots "0"
+ebot_spray_paints "1"
+ebot_eco_rounds "1"
+ebot_ignore_enemies "0"
+ebot_password_key "ebot_pass"
+ebot_password ""
+ebot_restrict_weapons ""
+ebot_force_team "any"
+ebot_camp_time_min "16"
+ebot_camp_time_max "48"
+ebot_name_tag "2"
+ebot_use_radio "1"
+ebot_chatter_path "radio/bot"
+ebot_follow_user_max "2"
+ebot_knife_mode "0"
+ebot_walk_allow "1"
+ebot_fake_ping "0"
+ebot_ping_affects_aim "0"
+ebot_display_avatar "0"
+ebot_save_bot_names "1"
+ebot_random_join_quit "0"
+ebot_stay_min "120"
+ebot_stay_max "3600"
+ebot_force_flashlight "0"
+ebot_zp_delay_custom "0.0"
+ebot_zm_use_flares "1"
+ebot_zm_use_grenade_percent "10"
+ebot_zm_escape_distance "250"
+ebot_zombie_count_as_path_cost "1"
+ebot_zombie_escape_mode "0"
+ebot_zombie_local_navigation "1"
+ebot_zombie_speed_factor "0.54"
+ebot_use_old_analyzer "0"
+ebot_analyze_auto_start "1"
+ebot_analyzer_min_fps "30.0"
+ebot_analyze_distance "40"
+ebot_analyze_starter_waypoints "1"
+ebot_analyze_disable_fall_connections "0"
+ebot_analyze_max_jump_height "62"
+ebot_breakable_health_limit "3000.0"
+ebot_always_use_2d_heuristic "0"
+ebot_heuristic_type "-1"
+ebot_download_waypoints "1"
+ebot_download_waypoints_from "https://github.com/EfeDursun125/EBOT-WP/raw/main"
+ebot_waypoint_size "7"
+ebot_waypoint_r "0"
+ebot_waypoint_g "255"
+ebot_waypoint_b "0"
+ebot_use_old_jump_method "0"
+ebot_has_semiclip "0"
+ebot_stuck_detect_height "72.0"
+ebot_auto_gamemode "1"
+ebot_gamemode "0"
+```
 
-## GitHub Actions and releases
+</details>
 
-Pushes and pull requests for `R13-stability` build both 32-bit plugins, run the Windows AddressSanitizer checks, and upload both archives as workflow artifacts. Push a tag such as `R13-v1` from this branch to publish a follow-up release.
-
-- `E-BOT.LEGACY.R13.zip` follows the original R12 addon layout, with both binaries in `ebot/dlls/`, the updated `ebot.cfg`, and the bundled configs and waypoints.
-- `updated.source.code.zip` contains the `include/`, `project/`, and `source/` directories at the archive root, alongside the updated config, regression test source, README, and license.
-
-## Verification
-
-The Windows x86 AddressSanitizer [regression suite](tests/production_safety.cpp) passed. Local Windows HLDS checks covered bot joins and removals, two map changes, and a clean shutdown. A separate run logged 32 bot joins. Linux i386 release and sanitizer builds compiled. Linux runtime testing, sustained full-server play, and the full Zombie Plague Special/AMXX stack remain unverified.
+For settings that apply to a single map, use `cstrike/maps/<map>_ebot.cfg`. [Waypoint-free Zombie Mod example](configs/ebot-waypoint-free.cfg)
 
 ## License and credits
 
