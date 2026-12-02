@@ -1,7 +1,7 @@
-static int g_seed = time(nullptr);
+static uint32_t g_seed = static_cast<uint32_t>(time(nullptr));
 int frand(void)
 {
-	g_seed = (214013 * g_seed + 2531011);
+	g_seed = 214013u * g_seed + 2531011u;
 	return (g_seed >> 16) & 0x7FFF;
 }
 
@@ -13,7 +13,7 @@ uint64_t fnext(void)
 	uint64_t s1 = s[1];
 	const uint64_t result = s0 + s1;
 	s1 ^= s0;
-	s[0] = (s0 << 55) | (s0 >> 9) ^ s1 ^ (s1 << 14);
+	s[0] = ((s0 << 55) | (s0 >> 9)) ^ s1 ^ (s1 << 14);
 	s[1] = (s1 << 36) | (s1 >> 28);
 	return result;
 }

@@ -23,27 +23,26 @@
 #endif
 #endif
 
-static size_t cache;
-
 int CRandomInt(const int min, const int max)
 {
-	if (min > max)
-		return frand() % (min - max + 1) + max;
-
-	return frand() % (max - min + 1) + min;
+	const int64_t low = min < max ? min : max;
+	const int64_t high = min < max ? max : min;
+	const uint64_t span = static_cast<uint64_t>(high - low) + 1;
+	const uint64_t draw = span <= 32768 ? static_cast<uint64_t>(frand()) : fnext();
+	return static_cast<int>(low + static_cast<int64_t>(draw % span));
 }
 
 float CRandomFloat(const float min, const float max)
 {
-	if (min > max)
-		return fnext() * (min - max) / UINT64_MAX + max;
-
-	return fnext() * (max - min) / UINT64_MAX + min;
+	const double low = min < max ? min : max;
+	const double high = min < max ? max : min;
+	const double fraction = static_cast<double>(fnext() >> 11) / 9007199254740992.0;
+	return static_cast<float>(low + fraction * (high - low));
 }
 
 bool ChanceOf(const int number)
 {
-	return CRandomInt(1, 101) < number;
+	return CRandomInt(1, 100) <= number;
 }
 
 float SquaredF(const float value)
@@ -53,12 +52,13 @@ float SquaredF(const float value)
 
 float SquaredI(const int value)
 {
-	return static_cast<float>(value * value);
+	return static_cast<float>(static_cast<int64_t>(value) * value);
 }
 
 int Squared(const int value)
 {
-	return value * value;
+	const int64_t squared = static_cast<int64_t>(value) * value;
+	return squared > INT_MAX ? INT_MAX : static_cast<int>(squared);
 }
 
 float AddTime(const float time)
@@ -176,6 +176,8 @@ float cabsf(const float value)
 
 int cabs(const int value)
 {
+	if (value == INT_MIN)
+		return INT_MAX;
 	if (value < 0)
 		return -value;
 
@@ -184,56 +186,27 @@ int cabs(const int value)
 
 float cceilf(const float value)
 {
-	const int intValue = static_cast<int>(value);
-	float result = static_cast<float>(intValue);
-
-	if (value > 0.0f)
-	{
-		if (result < value)
-			result += 1.0f;
-	}
-	else if (value < 0.0f)
-	{
-		if (result > value)
-			result -= 1.0f;
-	}
-
-	return result;
+	return value < 0.0f ? floorf(value) : ceilf(value);
 }
 
 double cceil(const double value)
 {
-	const int intValue = static_cast<int>(value);
-	double result = static_cast<double>(intValue);
-
-	if (value > 0.0)
-	{
-		if (result < value)
-			result += 1.0;
-	}
-	else if (value < 0.0)
-	{
-		if (result > value)
-			result -= 1.0;
-	}
-
-	return result;
+	return value < 0.0 ? floor(value) : ceil(value);
 }
 
 float cfloorf(const float value)
 {
-	return static_cast<float>(static_cast<int>(value));
+	return truncf(value);
 }
 
 double cfloor(const double value)
 {
-	return static_cast<double>(static_cast<int>(value));
+	return trunc(value);
 }
 
 float croundf(const float value)
 {
-	const int intValue = static_cast<int>(value);
-	float result = static_cast<float>(intValue);
+	float result = truncf(value);
 
 	if (value < 0.0f)
 	{
@@ -251,8 +224,7 @@ float croundf(const float value)
 
 double cround(const double value)
 {
-	const int intValue = static_cast<int>(value);
-	double result = static_cast<double>(intValue);
+	double result = trunc(value);
 
 	if (value < 0.0)
 	{
@@ -273,7 +245,7 @@ size_t cstrlen(const char* str)
 	if (str == nullptr)
 		return 0;
 
-	cache = 0;
+	size_t cache = 0;
 	while (cache < SIZE_MAX && str[cache] != '\0')
 		cache++;
 
@@ -322,7 +294,7 @@ int cstrncmp(const char* str1, const char* str2, const size_t num)
 	if (str2 == nullptr)
 		return 0;
 
-	for (cache = 0; cache < num; ++cache)
+	for (size_t cache = 0; cache < num; ++cache)
 	{
 		if (str1[cache] != str2[cache])
 			return (str1[cache] < str2[cache]) ? -1 : 1;
@@ -350,7 +322,7 @@ void cmemcpy(void* dest, const void* src, const size_t size)
 	char* dest2 = static_cast<char*>(dest);
 	const char* src2 = static_cast<const char*>(src);
 
-	for (cache = 0; cache < size; cache++)
+	for (size_t cache = 0; cache < size; cache++)
 		dest2[cache] = src2[cache];
 }
 
@@ -359,7 +331,7 @@ void cmemset(void* dest, const int value, const size_t count)
 	unsigned char* ptr = static_cast<unsigned char*>(dest);
 	const unsigned char byteValue = static_cast<unsigned char>(value);
 
-	for (cache = 0; cache < count; cache++)
+	for (size_t cache = 0; cache < count; cache++)
 	{
 		*ptr = byteValue;
 		ptr++;
@@ -395,7 +367,7 @@ int cctz(unsigned int value)
 	if (value == 0)
 		return sizeof(unsigned int) * 8;
 
-	cache = 0;
+	size_t cache = 0;
 	while ((value & 1) == 0)
 	{
 		value >>= 1;
@@ -446,41 +418,15 @@ void cstrtrim(char* string)
 	if (string == nullptr)
 		return;
 
-	char* ptr = string;
-	int length = 0, toggleFlag = 0, increment = 0;
-	while (*ptr++)
-		length++;
+	const char* start = string;
+	while (cspace(*start))
+		++start;
+	const char* end = start + cstrlen(start);
+	while (end > start && cspace(end[-1]))
+		--end;
 
-	for (cache = length - 1; cache >= 0; cache--)
-	{
-		if (!cspace(string[cache]))
-			break;
-		else
-		{
-			string[cache] = 0;
-			length--;
-		}
-	}
-
-	for (cache = 0; cache < length; cache++)
-	{
-		if (cspace(string[cache]) && !toggleFlag)
-		{
-			increment++;
-
-			if (increment + cache < length)
-				string[cache] = string[increment + cache];
-		}
-		else
-		{
-			if (!toggleFlag)
-				toggleFlag = 1;
-
-			if (increment)
-				string[cache] = string[increment + cache];
-		}
-	}
-
+	const size_t length = end - start;
+	cmemmove(string, start, length);
 	string[length] = 0;
 }
 
@@ -514,7 +460,7 @@ char* cstrncpy(char* dest, const char* src, const size_t count)
 	char* destPtr = dest;
 	const char* srcPtr = src;
 
-	cache = 0;
+	size_t cache = 0;
 	for (; cache < count && *srcPtr != '\0'; cache++, destPtr++, srcPtr++)
 		*destPtr = *srcPtr;
 
@@ -569,7 +515,7 @@ size_t cstrspn(const char* str, const char* charset)
 	if (str == nullptr || charset == nullptr)
 		return 0;
 
-	cache = 0;
+	size_t cache = 0;
 	while (*str != '\0')
 	{
 		const char* charset_ptr = charset;
@@ -601,7 +547,7 @@ size_t cstrcspn(const char* str, const char* charset)
 	if (str == nullptr || charset == nullptr)
 		return 0;
 
-	cache = 0;
+	size_t cache = 0;
 	while (*str != '\0')
 	{
 		const char* charset_ptr = charset;
@@ -633,27 +579,25 @@ int catoi(const char* str)
 	if (str == nullptr)
 		return -1;
 
-	int result = 0;
-	int sign = 1;
-	int i = 0;
+	while (*str == ' ')
+		++str;
+	const bool negative = *str == '-';
+	if (*str == '-' || *str == '+')
+		++str;
 
-	while (str[i] == ' ')
-		i++;
-
-	if (str[i] == '-' || str[i] == '+')
+	const unsigned int limit = static_cast<unsigned int>(INT_MAX) + (negative ? 1u : 0u);
+	unsigned int result = 0;
+	for (; *str >= '0' && *str <= '9'; ++str)
 	{
-		sign = (str[i] == '-') ? -1 : 1;
-		i++;
+		const unsigned int digit = *str - '0';
+		if (result > (limit - digit) / 10u)
+			return negative ? INT_MIN : INT_MAX;
+		result = result * 10u + digit;
 	}
 
-	while (str[i] >= '0' && str[i] <= '9')
-	{
-		result = result * 10 + (str[i] - '0');
-		i++;
-	}
-
-	result *= sign;
-	return result;
+	if (!negative)
+		return static_cast<int>(result);
+	return result == limit ? INT_MIN : -static_cast<int>(result);
 }
 
 float catof(const char* str)

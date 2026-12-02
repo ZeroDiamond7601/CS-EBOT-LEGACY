@@ -264,7 +264,7 @@ int Bot::FindGoal(void)
 		}
 	}
 
-	return m_chosenGoalIndex = g_waypoint->m_otherPoints.GetRandomElement();
+	return m_chosenGoalIndex = g_waypoint->m_otherPoints.IsEmpty() ? -1 : g_waypoint->m_otherPoints.GetRandomElement();
 }
 
 bool Bot::GoalIsValid(void)
@@ -412,7 +412,7 @@ bool Bot::DoWaypointNav(void)
 		else if (m_navNode.IsEmpty())
 			return false;
 
-		if ((g_mapType & MAP_DE) && g_bombPlanted && m_team == TEAM_COUNTER && GetCurrentTaskID() != TASK_ESCAPEFROMBOMB && GetCurrentGoalID() != -1)
+		if ((g_mapType & MAP_DE) && g_bombPlanted && m_team == TEAM_COUNTER && GetCurrentTaskID() != TASK_ESCAPEFROMBOMB && IsValidWaypoint(GetCurrentGoalID()))
 		{
 			const Vector bombOrigin = CheckBombAudible();
 
@@ -441,7 +441,7 @@ public:
 
 	inline bool IsEmpty(void) { return !m_size; }
 	inline int Size(void) { return m_size; }
-	void Insert(const int value, const float priority);
+	bool Insert(const int value, const float priority);
 	int Remove(void);
 
 private:
@@ -462,47 +462,42 @@ PriorityQueue::PriorityQueue(void)
 {
 	m_size = 0;
 	m_heapSize = g_numWaypoints * 2;
-	m_heap = new(std::nothrow) HeapNode[m_heapSize];
+	m_heap = static_cast<HeapNode*>(malloc(sizeof(HeapNode) * m_heapSize));
+	if (m_heap == nullptr)
+		m_heapSize = 0;
 }
 
 PriorityQueue::~PriorityQueue(void)
 {
-	if (m_heap != nullptr)
-	{
-		delete[] m_heap;
-		m_heap = nullptr;
-	}
-
-	m_size = 0;
-	m_heapSize = 0;
+	free(m_heap);
 }
 
 // inserts a value into the priority queue
-void PriorityQueue::Insert(const int value, const float priority)
+bool PriorityQueue::Insert(const int value, const float priority)
 {
-	if (m_heap == nullptr)
-		return;
-
 	if (m_size >= m_heapSize)
 	{
-		m_heapSize += 100;
-		m_heap = static_cast<HeapNode*>(realloc(m_heap, sizeof(HeapNode) * m_heapSize));
-	}
+		const int capacity = m_heapSize + 100;
+		auto* resized = static_cast<HeapNode*>(realloc(m_heap, sizeof(HeapNode) * capacity));
+		if (resized == nullptr)
+			return false;
 
-	if (m_heap == nullptr)
-		return;
+		m_heap = resized;
+		m_heapSize = capacity;
+	}
 
 	m_heap[m_size].priority = priority;
 	m_heap[m_size].id = value;
 
 	m_size++;
 	HeapSiftUp();
+	return true;
 }
 
 // removes the smallest item from the priority queue
 int PriorityQueue::Remove(void)
 {
-	if (m_heap == nullptr)
+	if (m_size == 0)
 		return -1;
 
 	const int retID = m_heap[0].id;
@@ -849,11 +844,14 @@ inline const float GF_CostNoHostage(const int index, const int parent, const int
 	if (path->flags & WAYPOINT_DJUMP)
 		return 65355.0f;
 
-	int i;
-	for (i = 0; i < Const_MaxPathIndex; i++)
+	const Path* source = g_waypoint->GetPath(index);
+	if (source == nullptr)
+		return 65355.0f;
+
+	for (int slot = 0; slot < Const_MaxPathIndex; ++slot)
 	{
-		const int neighbour = g_waypoint->GetPath(index)->index[i];
-		if (IsValidWaypoint(neighbour) && (path->connectionFlags[neighbour] & PATHFLAG_JUMP || path->connectionFlags[neighbour] & PATHFLAG_DOUBLE))
+		if (source->index[slot] == parent &&
+			(source->connectionFlags[slot] & (PATHFLAG_JUMP | PATHFLAG_DOUBLE)))
 			return 65355.0f;
 	}
 
@@ -907,12 +905,7 @@ inline const float HF_Euclidean(const int start, const int goal)
 	const Vector startOrigin = g_waypoint->GetPath(start)->origin;
 	const Vector goalOrigin = g_waypoint->GetPath(goal)->origin;
 
-	const float x = cabsf(startOrigin.x - goalOrigin.x);
-	const float y = cabsf(startOrigin.y - goalOrigin.y);
-	const float z = cabsf(startOrigin.z - goalOrigin.z);
-
-	const float euclidean = csqrtf(SquaredF(x) + SquaredF(y) + SquaredF(z));
-	return 1000.0f * (cceilf(euclidean) - euclidean);
+	return (startOrigin - goalOrigin).GetLength();
 }
 
 inline const float HF_Euclidean2D(const int start, const int goal)
@@ -920,11 +913,7 @@ inline const float HF_Euclidean2D(const int start, const int goal)
 	const Vector startOrigin = g_waypoint->GetPath(start)->origin;
 	const Vector goalOrigin = g_waypoint->GetPath(goal)->origin;
 
-	const float x = cabsf(startOrigin.x - goalOrigin.x);
-	const float y = cabsf(startOrigin.y - goalOrigin.y);
-
-	const float euclidean = csqrtf(SquaredF(x) + SquaredF(y));
-	return 1000.0f * (cceilf(euclidean) - euclidean);
+	return (startOrigin - goalOrigin).GetLength2D();
 }
 
 // this function finds a path from srcIndex to destIndex
@@ -956,7 +945,12 @@ void Bot::FindPath(int srcIndex, int destIndex)
 	}
 
 	if (!IsValidWaypoint(destIndex))
+	{
+		if (g_waypoint->m_otherPoints.IsEmpty())
+			return;
+
 		destIndex = g_waypoint->m_otherPoints.GetRandomElement();
+	}
 
 	if (srcIndex == destIndex)
 	{
@@ -1059,7 +1053,8 @@ void Bot::FindPath(int srcIndex, int destIndex)
 	srcWaypoint->state = State::Open;
 
 	PriorityQueue openList;
-	openList.Insert(srcIndex, srcWaypoint->f);
+	if (!openList.Insert(srcIndex, srcWaypoint->f))
+		return;
 	while (!openList.IsEmpty())
 	{
 		// remove the first node from the open list
@@ -1078,7 +1073,11 @@ void Bot::FindPath(int srcIndex, int destIndex)
 
 			do
 			{
-				m_navNode.Add(currentIndex);
+				if (!m_navNode.Add(currentIndex))
+				{
+					DeleteSearchNodes();
+					return;
+				}
 				currentIndex = waypoints[currentIndex].parent;
 			} while (IsValidWaypoint(currentIndex));
 
@@ -1135,7 +1134,8 @@ void Bot::FindPath(int srcIndex, int destIndex)
 				childWaypoint->state = State::Open;
 				childWaypoint->g = g;
 				childWaypoint->f = f;
-				openList.Insert(self, childWaypoint->f);
+				if (!openList.Insert(self, childWaypoint->f))
+					return;
 			}
 		}
 	}
@@ -1175,7 +1175,7 @@ void Bot::FindShortestPath(int srcIndex, int destIndex)
 		}
 	}
 
-	if (!IsValidWaypoint(destIndex))
+	if (srcIndex < 0 || srcIndex >= Const_MaxWaypoints || !IsValidWaypoint(destIndex))
 		return;
 
 	if (srcIndex == destIndex)
@@ -1200,7 +1200,8 @@ void Bot::FindShortestPath(int srcIndex, int destIndex)
 	srcWaypoint->state = State::Open;
 
 	PriorityQueue openList;
-	openList.Insert(srcIndex, srcWaypoint->f);
+	if (!openList.Insert(srcIndex, srcWaypoint->f))
+		return;
 	while (!openList.IsEmpty())
 	{
 		// remove the first node from the open list
@@ -1219,7 +1220,11 @@ void Bot::FindShortestPath(int srcIndex, int destIndex)
 
 			do
 			{
-				m_navNode.Add(currentIndex);
+				if (!m_navNode.Add(currentIndex))
+				{
+					DeleteSearchNodes();
+					return;
+				}
 				currentIndex = waypoints[currentIndex].parent;
 			} while (IsValidWaypoint(currentIndex));
 
@@ -1271,7 +1276,8 @@ void Bot::FindShortestPath(int srcIndex, int destIndex)
 				childWaypoint->parent = currentIndex;
 				childWaypoint->state = State::Open;
 				childWaypoint->f = f;
-				openList.Insert(self, childWaypoint->f);
+				if (!openList.Insert(self, childWaypoint->f))
+					return;
 			}
 		}
 	}
@@ -1291,7 +1297,7 @@ void Bot::CheckTouchEntity(edict_t* entity)
 	if (entity->v.takedamage == DAMAGE_NO)
 	{
 		// defuse bomb
-		if (m_team == TEAM_COUNTER && cstrcmp(STRING(entity->v.model) + 9, "c4.mdl") == 0)
+		if (m_team == TEAM_COUNTER && cstrcmp(GetWorldModelName(entity), "c4.mdl") == 0)
 		{
 			if (GetCurrentTaskID() != TASK_DEFUSEBOMB)
 			{
@@ -1514,7 +1520,7 @@ int Bot::FindWaypoint(bool skipLag)
 		else if (m_team == TEAM_TERRORIST && g_waypoint->GetPath(at)->flags & WAYPOINT_HUMANONLY)
 			continue;
 
-		bool skip = !!(int(g_waypoint->GetPath(at)->index) == m_currentWaypointIndex);
+		bool skip = at == m_currentWaypointIndex;
 
 		// skip current and recent previous nodes
 		if (at == m_prevWptIndex)
@@ -1648,38 +1654,30 @@ void Bot::SetWaypointOrigin(void)
 			{
 				if (length > 3)
 				{
-					const Vector origin = g_waypoint->GetPath(m_navNode.At(0))->origin;
-					if (IsVisible(origin, GetEntity()))
+					const Path* first = g_waypoint->GetPath(m_navNode.First());
+					if (first != nullptr && IsVisible(first->origin, GetEntity()))
 					{
-						const Vector origin2 = g_waypoint->GetPath(m_navNode.At(1))->origin;
-						if (IsVisible(origin2, GetEntity()))
+						const Path* second = g_waypoint->GetPath(m_navNode.Next());
+						if (second != nullptr && IsVisible(second->origin, GetEntity()))
 						{
-							Vector origin3;
-							if (length > 3 && IsVisible((origin3 = g_waypoint->GetPath(m_navNode.At(2))->origin), GetEntity()))
-							{
-								isSmooth = true;
-								m_waypointOrigin = SmoothMaxMax(m_prevOrigin, m_waypointOrigin, origin, origin2, origin3);
-							}
+							const Path* third = g_waypoint->GetPath(m_navNode.At(2));
+							if (third != nullptr && IsVisible(third->origin, GetEntity()))
+								m_waypointOrigin = SmoothMaxMax(m_prevOrigin, m_waypointOrigin, first->origin, second->origin, third->origin);
 							else
-							{
-								isSmooth = true;
-								m_waypointOrigin = SmoothMax(m_prevOrigin, m_waypointOrigin, origin, origin2);
-							}
+								m_waypointOrigin = SmoothMax(m_prevOrigin, m_waypointOrigin, first->origin, second->origin);
 						}
 						else
-						{
-							isSmooth = true;
-							m_waypointOrigin = Smooth(m_waypointOrigin, origin);
-						}
+							m_waypointOrigin = Smooth(m_waypointOrigin, first->origin);
+						isSmooth = true;
 					}
 				}
 				else
 				{
-					const Vector& origin = g_waypoint->GetPath(m_navNode.Next())->origin;
-					if (IsVisible(origin, GetEntity()))
+					const Path* next = g_waypoint->GetPath(m_navNode.Next());
+					if (next != nullptr && IsVisible(next->origin, GetEntity()))
 					{
 						isSmooth = true;
-						m_waypointOrigin = Smooth(m_waypointOrigin, origin);
+						m_waypointOrigin = Smooth(m_waypointOrigin, next->origin);
 					}
 				}
 			}
@@ -1824,7 +1822,7 @@ int Bot::ChooseBombWaypoint(void)
 	// this function finds the best goal (bomb) waypoint for CTs when searching for a planted bomb.
 
 	if (g_waypoint->m_goalPoints.IsEmpty())
-		return CRandomInt(0, g_numWaypoints - 1); // reliability check
+		return g_numWaypoints > 0 ? CRandomInt(0, g_numWaypoints - 1) : -1;
 
 	Vector bombOrigin = CheckBombAudible();
 
@@ -1834,13 +1832,16 @@ int Bot::ChooseBombWaypoint(void)
 
 	Array <int> goals;
 
-	int goal = 0, count = 0;
-	float lastDistance = 65355.0f;
+	int goal = -1, count = 0;
+	float lastDistance = FLT_MAX;
 
 	// find nearest goal waypoint either to bomb (if "heard" or player)
 	ITERATE_ARRAY(g_waypoint->m_goalPoints, i)
 	{
-		float distance = (g_waypoint->GetPath(g_waypoint->m_goalPoints[i])->origin - bombOrigin).GetLengthSquared2D();
+		const Path* path = g_waypoint->GetPath(g_waypoint->m_goalPoints[i]);
+		if (path == nullptr)
+			continue;
+		const float distance = (path->origin - bombOrigin).GetLengthSquared2D();
 
 		// check if we got more close distance
 		if (distance < lastDistance)
@@ -1852,7 +1853,7 @@ int Bot::ChooseBombWaypoint(void)
 		}
 	}
 
-	while (g_waypoint->IsGoalVisited(goal))
+	while (!goals.IsEmpty() && g_waypoint->IsGoalVisited(goal))
 	{
 		if (g_waypoint->m_goalPoints.GetElementNumber() == 1)
 			goal = g_waypoint->m_goalPoints[0];
@@ -1874,7 +1875,7 @@ int Bot::FindDefendWaypoint(Vector origin)
 
 	// no camp waypoints
 	if (g_waypoint->m_campPoints.IsEmpty())
-		return CRandomInt(0, g_numWaypoints - 1);
+		return g_waypoint->FindNearest(origin, 99999.0f, -1, GetEntity());
 
 	// invalid index
 	if (!IsValidWaypoint(m_currentWaypointIndex))
@@ -2029,12 +2030,17 @@ bool Bot::HeadTowardWaypoint(void)
 	if (!m_navNode.IsEmpty())
 	{
 		const int destIndex = m_navNode.First();
+		if (g_waypoint->GetPath(destIndex) == nullptr)
+		{
+			DeleteSearchNodes();
+			return false;
+		}
 
 		// find out about connection flags
 		int i;
 		for (i = 0; i < Const_MaxPathIndex; i++)
 		{
-			if (m_waypoint.index[i] == m_navNode.First())
+			if (m_waypoint.index[i] == destIndex)
 			{
 				m_currentTravelFlags = m_waypoint.connectionFlags[i];
 				m_jumpFinished = false;
@@ -2638,7 +2644,7 @@ int Bot::GetCampAimingWaypoint(void)
 	else if (!OkWaypoints.IsEmpty())
 		return OkWaypoints.GetRandomElement();
 
-	return g_waypoint->m_otherPoints.GetRandomElement();
+	return g_waypoint->m_otherPoints.IsEmpty() ? -1 : g_waypoint->m_otherPoints.GetRandomElement();
 }
 
 void Bot::FacePosition(void)
@@ -2851,7 +2857,7 @@ int Bot::FindLoosedBomb(void)
 	// search the bomb on the map
 	while (!FNullEnt(bombEntity = FIND_ENTITY_BY_CLASSNAME(bombEntity, "weaponbox")))
 	{
-		if (cstrcmp(STRING(bombEntity->v.model) + 9, "backpack.mdl") == 0)
+		if (cstrcmp(GetWorldModelName(bombEntity), "backpack.mdl") == 0)
 		{
 			const Vector bombOrigin = GetEntityOrigin(bombEntity);
 			const int nearestIndex = g_waypoint->FindNearest(bombOrigin, 512.0f, -1, bombEntity);

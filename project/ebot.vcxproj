@@ -269,6 +269,7 @@
     <ClCompile Include="..\source\engine.cpp" />
     <ClCompile Include="..\source\globals.cpp" />
     <ClCompile Include="..\source\interface.cpp" />
+    <ClCompile Include="..\source\local_navigation.cpp" />
     <ClCompile Include="..\source\navigate.cpp" />
     <ClCompile Include="..\source\netmsg.cpp" />
     <ClCompile Include="..\source\precomp.cpp">

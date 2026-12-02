@@ -106,9 +106,11 @@ typedef void (*EntityPtr_t) (entvars_t*);
 class Library
 {
 private:
-    HMODULE m_ptr;
+    HMODULE m_ptr = nullptr;
 
 public:
+    Library(const Library&) = delete;
+    Library& operator=(const Library&) = delete;
 
     Library(const char* fileName)
     {
@@ -132,7 +134,7 @@ public:
         if (!IsLoaded())
             return nullptr;
 
-        return GetProcAddress(m_ptr, functionName);
+        return reinterpret_cast<void*>(GetProcAddress(m_ptr, functionName));
     }
 
     inline bool IsLoaded(void) const
@@ -146,9 +148,11 @@ public:
 class Library
 {
 private:
-    void* m_ptr;
+    void* m_ptr = nullptr;
 
 public:
+    Library(const Library&) = delete;
+    Library& operator=(const Library&) = delete;
 
     Library(const char* fileName)
     {

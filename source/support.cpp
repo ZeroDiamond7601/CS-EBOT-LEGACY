@@ -176,10 +176,8 @@ Vector GetNearestWalkablePosition(const Vector& origin, edict_t* ent, bool retur
 	else
 		FirstOrigin = nullvec;
 
-	if (g_numWaypoints > 0)
-		SecondOrigin = g_waypoint->GetPath(g_waypoint->FindNearest(origin))->origin; // get nearest waypoint for walk
-	else
-		SecondOrigin = nullvec;
+	const Path* waypoint = g_waypoint->GetPath(g_waypoint->FindNearest(origin));
+	SecondOrigin = waypoint != nullptr ? waypoint->origin : nullvec;
 
 	if (FirstOrigin == nullvec)
 		BestOrigin = SecondOrigin;
@@ -270,39 +268,43 @@ void DisplayMenuToClient(edict_t* ent, MenuText* menu)
 	if (!IsValidPlayer(ent))
 		return;
 
-	int clientIndex = ENTINDEX(ent) - 1;
+	const int clientIndex = ENTINDEX(ent) - 1;
+	const int messageId = g_netMsg->GetId(NETMSG_SHOWMENU);
+	if (clientIndex < 0 || clientIndex >= engine->GetMaxClients() || !g_sendMessage || messageId <= 0)
+		return;
 
 	if (menu != nullptr)
 	{
 		String tempText = String(menu->menuText);
 		tempText.Replace("\v", "\n");
 
-		char* text = tempText;
-		tempText = String(text);
+		for (int i = 0; i <= 9; ++i)
+		{
+			char item[] = "0.";
+			char colored[] = "\\r0.\\w";
+			item[0] = colored[2] = static_cast<char>('0' + i);
+			tempText.Replace(item, colored);
+		}
 
-		// make menu looks best
-		int i;
-		for (i = 0; i <= 9; i++)
-			tempText.Replace(FormatBuffer("%d.", i), FormatBuffer("\\r%d.\\w", i));
-
-		text = tempText;
-
+		const char* text = tempText.GetBuffer();
 		while (cstrlen(text) >= 64)
 		{
-			MESSAGE_BEGIN(MSG_ONE_UNRELIABLE, g_netMsg->GetId(NETMSG_SHOWMENU), nullptr, ent);
+			MESSAGE_BEGIN(MSG_ONE_UNRELIABLE, messageId, nullptr, ent);
 			WRITE_SHORT(menu->validSlots);
 			WRITE_CHAR(-1);
 			WRITE_BYTE(1);
 
-			for (i = 0; i <= 63; i++)
-				WRITE_CHAR(text[i]);
+			char chunk[65];
+			memcpy(chunk, text, 64);
+			chunk[64] = '\0';
+			WRITE_STRING(chunk);
 
 			MESSAGE_END();
 
 			text += 64;
 		}
 
-		MESSAGE_BEGIN(MSG_ONE_UNRELIABLE, g_netMsg->GetId(NETMSG_SHOWMENU), nullptr, ent);
+		MESSAGE_BEGIN(MSG_ONE_UNRELIABLE, messageId, nullptr, ent);
 		WRITE_SHORT(menu->validSlots);
 		WRITE_CHAR(-1);
 		WRITE_BYTE(0);
@@ -313,7 +315,7 @@ void DisplayMenuToClient(edict_t* ent, MenuText* menu)
 	}
 	else
 	{
-		MESSAGE_BEGIN(MSG_ONE_UNRELIABLE, g_netMsg->GetId(NETMSG_SHOWMENU), nullptr, ent);
+		MESSAGE_BEGIN(MSG_ONE_UNRELIABLE, messageId, nullptr, ent);
 		WRITE_SHORT(0);
 		WRITE_CHAR(0);
 		WRITE_BYTE(0);
@@ -329,13 +331,12 @@ void DisplayMenuToClient(edict_t* ent, MenuText* menu)
 // this function draw spraypaint depending on the tracing results
 void DecalTrace(entvars_t* pev, TraceResult* trace, int logotypeIndex)
 {
-	if (FNullEnt(pev))
+	if (FNullEnt(pev) || trace == nullptr)
 		return;
 
-	static Array <String> logotypes;
-
-	if (logotypes.IsEmpty())
-		logotypes = String("{biohaz;{graf004;{graf005;{lambda06;{target;{hand1").Split(";");
+	static const char* const logotypes[] = {"{biohaz", "{graf004", "{graf005", "{lambda06", "{target", "{hand1"};
+	if (logotypeIndex < 0 || logotypeIndex >= ARRAYSIZE_HLSDK(logotypes))
+		logotypeIndex = 3;
 
 	int entityIndex = -1, message = TE_DECAL;
 	int decalIndex = (*g_engfuncs.pfnDecalIndex) (logotypes[logotypeIndex]);
@@ -375,7 +376,7 @@ void DecalTrace(entvars_t* pev, TraceResult* trace, int logotypeIndex)
 		}
 	}
 
-	if (logotypes[logotypeIndex].Contains("{"))
+	if (logotypes[logotypeIndex][0] == '{')
 	{
 		MESSAGE_BEGIN(MSG_BROADCAST, SVC_TEMPENTITY);
 		WRITE_BYTE(TE_PLAYERDECAL);
@@ -412,60 +413,80 @@ void FreeLibraryMemory(void)
 
 bool SetEntityAction(int index, int team, int action)
 {
-	int i;
 	if (index == -1)
 	{
-		for (i = 0; i < entityNum; i++)
+		for (int i = 0; i < entityNum; i++)
 			SetEntityActionData(i);
-		return 1;
+		return true;
+	}
+
+	if (g_pGlobals == nullptr || index <= 0 || index >= g_pGlobals->maxEntities)
+		return false;
+
+	if (action == -1)
+	{
+		for (int i = 0; i < entityNum; ++i)
+		{
+			if (g_entityId[i] != index)
+				continue;
+			SetEntityActionData(i);
+			return true;
+		}
+		return false;
 	}
 
 	edict_t* entity = INDEXENT(index);
-	if (FNullEnt(entity) || !IsAlive(entity))
-		return -1;
+	if (FNullEnt(entity) || entity->free || !IsAlive(entity) || IsValidPlayer(entity))
+		return false;
 
-	if (IsValidPlayer(entity))
-		return -1;
-
-	for (i = 0; i < entityNum; i++)
+	int freeSlot = -1;
+	for (int i = 0; i < entityNum; ++i)
 	{
 		if (g_entityId[i] == index)
 		{
-			if (action != -1)
-			{
-				if (team != g_entityTeam[i] || action != g_entityAction[i])
-					SetEntityActionData(i, index, team, action);
-			}
-			else
-				SetEntityActionData(i);
-
-			return 1;
+			if (team != g_entityTeam[i] || action != g_entityAction[i] || g_entitySerial[i] != entity->serialnumber)
+				SetEntityActionData(i, index, team, action, entity->serialnumber);
+			return true;
 		}
+		if (freeSlot == -1 && GetTrackedEntity(i) == nullptr)
+			freeSlot = i;
 	}
 
-	if (action == -1)
-		return -1;
-
-	for (i = 0; i < entityNum; i++)
-	{
-		if (g_entityId[i] == -1)
-		{
-			SetEntityActionData(i, index, team, action);
-			return 1;
-		}
-	}
-
-	return -1;
+	if (freeSlot == -1)
+		return false;
+	SetEntityActionData(freeSlot, index, team, action, entity->serialnumber);
+	return true;
 }
 
-void SetEntityActionData(int i, int index, int team, int action)
+edict_t* GetTrackedEntity(int slot)
+{
+	if (slot < 0 || slot >= entityNum || g_pGlobals == nullptr)
+		return nullptr;
+	const int index = g_entityId[slot];
+	if (index <= 0 || index >= g_pGlobals->maxEntities)
+		return nullptr;
+	edict_t* entity = INDEXENT(index);
+	if (FNullEnt(entity) || entity->free || entity->serialnumber != g_entitySerial[slot])
+		return nullptr;
+	return entity;
+}
+
+void SetEntityActionData(int i, int index, int team, int action, int serial)
 {
 	g_entityId[i] = index;
+	g_entitySerial[i] = serial;
 	g_entityTeam[i] = team;
 	g_entityAction[i] = action;
 	g_entityWpIndex[i] = -1;
 	g_entityGetWpOrigin[i] = nullvec;
 	g_entityGetWpTime[i] = 0.0f;
+}
+
+static const char* const* fakeCommandArguments;
+
+const char* GetFakeCommandArgument(int index)
+{
+	return fakeCommandArguments != nullptr && index >= 0 && index < g_fakeArgc ? fakeCommandArguments[index] : "";
 }
 
 void FakeClientCommand(edict_t* fakeClient, const char* format, ...)
@@ -476,73 +497,91 @@ void FakeClientCommand(edict_t* fakeClient, const char* format, ...)
 	// supply directly the whole string as if you were typing it in the bot's "console". It
 	// is supposed to work exactly like the pfnClientCommand (server-sided client command).
 
-	if (!IsValidBot(fakeClient))
+	if (!IsValidBot(fakeClient) || format == nullptr)
 		return;
 
 	va_list ap;
-	static char command[256];
-	int stop, i, stringIndex = 0;
+	char command[sizeof(g_fakeArgv)];
 
 	va_start(ap, format);
-	vsnprintf(command, sizeof(command), format, ap);
+	const int length = vsnprintf(command, sizeof(command), format, ap);
 	va_end(ap);
 
-	if (IsNullString(command))
+	if (length <= 0 || static_cast<size_t>(length) >= sizeof(command))
 		return;
 
-	g_isFakeCommand = true;
-	const size_t length = cstrlen(command);
-
-	while (stringIndex < length)
+	struct CommandContext
 	{
-		const int start = stringIndex;
+		bool active = g_isFakeCommand;
+		int argc = g_fakeArgc;
+		const char* const* arguments = fakeCommandArguments;
+		char argv[sizeof(g_fakeArgv)];
 
-		while (stringIndex < length && command[stringIndex] != ';')
-			stringIndex++;
-
-		if (command[stringIndex - 1] == '\n')
-			stop = stringIndex - 2;
-		else
-			stop = stringIndex - 1;
-
-		for (i = start; i <= stop; i++)
-			g_fakeArgv[i - start] = command[i];
-
-		g_fakeArgv[i - start] = 0;
-		stringIndex++;
-
-		int index = 0;
-		g_fakeArgc = 0;
-
-		while (index < i - start)
+		CommandContext() { memcpy(argv, g_fakeArgv, sizeof(argv)); }
+		~CommandContext()
 		{
-			while (index < i - start && g_fakeArgv[index] == ' ')
-				index++;
-
-			if (g_fakeArgv[index] == '"')
-			{
-				index++;
-
-				while (index < i - start && g_fakeArgv[index] != '"')
-					index++;
-
-				index++;
-			}
-			else
-			{
-				while (index < i - start && g_fakeArgv[index] != ' ')
-					index++;
-			}
-
-			g_fakeArgc++;
+			memcpy(g_fakeArgv, argv, sizeof(argv));
+			g_fakeArgc = argc;
+			g_isFakeCommand = active;
+			fakeCommandArguments = arguments;
 		}
-
-		MDLL_ClientCommand(fakeClient);
+	} context;
+	g_isFakeCommand = true;
+	const int serial = fakeClient->serialnumber;
+	const auto isSpace = [](char ch) { return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'; };
+	for (int start = 0; start < length;)
+	{
+		int stop = start;
+		bool quoted = false;
+		for (; stop < length; ++stop)
+		{
+			if (command[stop] == '"')
+				quoted = !quoted;
+			else if (command[stop] == ';' && !quoted)
+				break;
+		}
+		const int next = stop + 1;
+		while (start < stop && isSpace(command[start]))
+			++start;
+		while (stop > start && isSpace(command[stop - 1]))
+			--stop;
+		if (start < stop)
+		{
+			const int size = stop - start;
+			memcpy(g_fakeArgv, command + start, size);
+			g_fakeArgv[size] = '\0';
+			g_fakeArgc = 0;
+			char words[sizeof(g_fakeArgv)];
+			const char* arguments[sizeof(g_fakeArgv) / 2 + 1];
+			char* word = words;
+			for (int i = start; i < stop;)
+			{
+				arguments[g_fakeArgc++] = word;
+				if (command[i] == '"')
+				{
+					++i;
+					while (i < stop && command[i] != '"')
+						*word++ = command[i++];
+					if (i < stop)
+						++i;
+				}
+				else
+				{
+					while (i < stop && !isSpace(command[i]))
+						*word++ = command[i++];
+				}
+				*word++ = '\0';
+				while (i < stop && isSpace(command[i]))
+					++i;
+			}
+			if (fakeClient->free || fakeClient->serialnumber != serial || !IsValidBot(fakeClient))
+				return;
+			fakeCommandArguments = arguments;
+			MDLL_ClientCommand(fakeClient);
+			fakeCommandArguments = context.arguments;
+		}
+		start = next;
 	}
-
-	g_fakeArgv[0] = 0;
-	g_isFakeCommand = false;
-	g_fakeArgc = 0;
 }
 
 const char* GetField(const char* string, int fieldId, bool endLine)
@@ -564,6 +603,8 @@ const char* GetField(const char* string, int fieldId, bool endLine)
 	int length, i, index = 0, fieldCount = 0, start, stop;
 
 	field[0] = 0; // reset field
+	if (string == nullptr || fieldId < 0)
+		return field;
 	length = cstrlen(string); // get length of string
 
 	// while we have not reached end of line
@@ -597,7 +638,7 @@ const char* GetField(const char* string, int fieldId, bool endLine)
 		// is this field we just processed the wanted one ?
 		if (fieldCount == fieldId)
 		{
-			for (i = start; i <= stop; i++)
+			for (i = start; i <= stop && i - start < static_cast<int>(sizeof(field)) - 1; i++)
 				field[i - start] = string[i]; // store the field value in a string
 
 			field[i - start] = 0; // terminate the string
@@ -608,7 +649,11 @@ const char* GetField(const char* string, int fieldId, bool endLine)
 	}
 
 	if (endLine)
-		field[cstrlen(field) - 1] = 0;
+	{
+		int used = cstrlen(field);
+		while (used > 0 && (field[used - 1] == '\n' || field[used - 1] == '\r'))
+			field[--used] = '\0';
+	}
 
 	cstrtrim(field);
 
@@ -617,10 +662,14 @@ const char* GetField(const char* string, int fieldId, bool endLine)
 
 const char* GetModName(void)
 {
-	static char modName[256];
+	static char modName[MAX_PATH];
 
+	modName[0] = '\0';
 	GET_GAME_DIR(modName); // ask the engine for the MOD directory path
+	modName[sizeof(modName) - 1] = '\0';
 	int length = cstrlen(modName); // get the length of the returned string
+	if (length == 0)
+		return modName;
 
 	// format the returned string to get the last directory name
 	int stop = length - 1;
@@ -673,12 +722,12 @@ void RoundInit(void)
 	g_roundEnded = false;
 	g_audioTime = 0.0f;
 
-	for (const auto& client : g_clients)
+	for (int i = 0; i < ARRAYSIZE_HLSDK(g_clients); ++i)
 	{
-		if (g_botManager->GetBot(client.index) != nullptr)
-			g_botManager->GetBot(client.index)->NewRound();
+		if (Bot* bot = g_botManager->GetBot(i))
+			bot->NewRound();
 
-		g_radioSelect[client.index] = 0;
+		g_radioSelect[i] = 0;
 	}
 
 	g_bombSayString = false;
@@ -984,10 +1033,19 @@ bool IsDeathmatchMode(void)
 
 bool IsValidWaypoint(int index)
 {
-	if (index < 0 || index >= g_numWaypoints)
+	if (index < 0 || index >= g_numWaypoints || index >= Const_MaxWaypoints)
 		return false;
 
 	return true;
+}
+
+const char* GetWorldModelName(const edict_t* entity)
+{
+	if (entity == nullptr || g_pGlobals == nullptr || g_pGlobals->pStringBase == nullptr)
+		return "";
+	const char* model = STRING(entity->v.model);
+	constexpr size_t prefixLength = sizeof("models/w_") - 1;
+	return cstrlen(model) >= prefixLength ? model + prefixLength : "";
 }
 
 int GetGameMode(void)
@@ -1025,7 +1083,7 @@ int GetTeam(edict_t* ent)
 			if (g_entityId[i] == -1)
 				continue;
 
-			if (ent == INDEXENT(g_entityId[i]))
+			if (ent == GetTrackedEntity(i))
 			{
 				player_team = g_entityTeam[i];
 				break;
@@ -1036,6 +1094,8 @@ int GetTeam(edict_t* ent)
 	}
 
 	int client = ENTINDEX(ent);
+	if (client <= 0 || client > ARRAYSIZE_HLSDK(g_clients))
+		return TEAM_COUNT;
 	if (ebot_ignore_enemies.GetBool())
 		player_team = TEAM_COUNTER;
 	else if (GetGameMode() == MODE_ZP)
@@ -1044,23 +1104,26 @@ int GetTeam(edict_t* ent)
 			player_team = TEAM_COUNTER;
 		else if (g_roundEnded)
 			player_team = TEAM_TERRORIST;
-		else
+		else if (ent->pvPrivateData != nullptr)
 			player_team = *((int*)ent->pvPrivateData + OFFSET_TEAM) - 1;
 	}
 	else if (GetGameMode() == MODE_DM)
 		player_team = client * client;
 	else if (GetGameMode() == MODE_NOTEAM)
 		player_team = 2;
-	else
+	else if (ent->pvPrivateData != nullptr)
 		player_team = *((int*)ent->pvPrivateData + OFFSET_TEAM) - 1;
 
-	g_clients[client].team = player_team;
+	g_clients[client - 1].team = player_team;
 
 	return player_team;
 }
 
 int SetEntityWaypoint(edict_t* ent, int mode)
 {
+	if (g_numWaypoints <= 0)
+		return -1;
+
 	Vector origin = GetEntityOrigin(ent);
 	if (origin == nullvec)
 		return -1;
@@ -1074,7 +1137,7 @@ int SetEntityWaypoint(edict_t* ent, int mode)
 	{
 		for (int j = 0; j < entityNum; j++)
 		{
-			if (g_entityId[j] == -1 || ent != INDEXENT(g_entityId[j]))
+			if (g_entityId[j] == -1 || ent != GetTrackedEntity(j))
 				continue;
 
 			i = j;
@@ -1082,7 +1145,7 @@ int SetEntityWaypoint(edict_t* ent, int mode)
 		}
 	}
 
-	if (i == -1)
+	if (i < 0 || (isPlayer && i >= ARRAYSIZE_HLSDK(g_clients)))
 		return -1;
 
 	bool needCheckNewWaypoint = false;
@@ -1182,7 +1245,7 @@ int GetEntityWaypoint(edict_t* ent)
 			if (g_entityId[i] == -1)
 				continue;
 
-			if (ent != INDEXENT(g_entityId[i]))
+			if (ent != GetTrackedEntity(i))
 				continue;
 
 			if (g_entityWpIndex[i] >= 0 && g_entityWpIndex[i] < g_numWaypoints)
@@ -1195,7 +1258,9 @@ int GetEntityWaypoint(edict_t* ent)
 	}
 
 	int client = ENTINDEX(ent) - 1;
-	if (g_clients[client].getWPTime < engine->GetTime() + 1.5f || (g_clients[client].wpIndex == -1 && g_clients[client].wpIndex2 == -1))
+	if (client < 0 || client >= ARRAYSIZE_HLSDK(g_clients))
+		return -1;
+	if (g_clients[client].getWPTime + 1.5f < engine->GetTime() || (g_clients[client].wpIndex == -1 && g_clients[client].wpIndex2 == -1))
 		SetEntityWaypoint(ent);
 
 	return g_clients[client].wpIndex;
@@ -1214,7 +1279,7 @@ bool IsZombieEntity(edict_t* ent)
 
 bool IsValidPlayer(edict_t* ent)
 {
-	if (FNullEnt(ent))
+	if (FNullEnt(ent) || ent->free)
 		return false;
 
 	if ((ent->v.flags & (FL_CLIENT | FL_FAKECLIENT)) || (cstrcmp(STRING(ent->v.classname), "player") == 0))
@@ -1246,7 +1311,7 @@ bool IsDedicatedServer(void)
 }
 
 // this function tests if a file exists by attempting to open it
-bool TryFileOpen(char* fileName)
+bool TryFileOpen(const char* fileName)
 {
 	File fp;
 	// check if got valid handle
@@ -1268,8 +1333,10 @@ void HudMessage(edict_t* ent, bool toCenter, const Color& rgb, char* format, ...
 	char buffer[1024];
 
 	va_start(ap, format);
-	vsprintf(buffer, format, ap);
+	const int written = vsnprintf(buffer, sizeof(buffer), format, ap);
 	va_end(ap);
+	if (written < 0)
+		return;
 
 	MESSAGE_BEGIN(MSG_ONE, SVC_TEMPENTITY, nullptr, ent);
 	WRITE_BYTE(TE_TEXTMESSAGE);
@@ -1299,10 +1366,14 @@ void ServerPrint(const char* format, ...)
 	char string[3072];
 
 	va_start(ap, format);
-	vsprintf(string, format, ap);
+	const int written = vsnprintf(string, sizeof(string), format, ap);
 	va_end(ap);
+	if (written < 0)
+		return;
 
-	SERVER_PRINT(FormatBuffer("[%s] %s\n", PRODUCT_LOGTAG, string));
+	char line[sizeof(string) + sizeof(PRODUCT_LOGTAG) + 4];
+	snprintf(line, sizeof(line), "[%s] %s\n", PRODUCT_LOGTAG, string);
+	SERVER_PRINT(line);
 }
 
 void ServerPrintNoTag(const char* format, ...)
@@ -1311,10 +1382,13 @@ void ServerPrintNoTag(const char* format, ...)
 	char string[3072];
 
 	va_start(ap, format);
-	vsprintf(string, format, ap);
+	const int written = vsnprintf(string, sizeof(string) - 1, format, ap);
 	va_end(ap);
+	if (written < 0)
+		return;
 
-	SERVER_PRINT(FormatBuffer("%s\n", string));
+	cstrcat(string, "\n");
+	SERVER_PRINT(string);
 }
 
 void CenterPrint(const char* format, ...)
@@ -1323,21 +1397,26 @@ void CenterPrint(const char* format, ...)
 	char string[2048];
 
 	va_start(ap, format);
-	vsprintf(string, format, ap);
+	const int written = vsnprintf(string, sizeof(string), format, ap);
 	va_end(ap);
+	if (written < 0)
+		return;
 
 	if (IsDedicatedServer())
 	{
-		ServerPrint(string);
+		ServerPrint("%s", string);
 		return;
 	}
 
-	if (!g_sendMessage)
+	const int messageId = g_netMsg->GetId(NETMSG_TEXTMSG);
+	if (!g_sendMessage || messageId <= 0)
 		return;
 
-	MESSAGE_BEGIN(MSG_BROADCAST, g_netMsg->GetId(NETMSG_TEXTMSG));
+	char text[191];
+	snprintf(text, sizeof(text), "%.189s\n", string);
+	MESSAGE_BEGIN(MSG_BROADCAST, messageId);
 	WRITE_BYTE(HUD_PRINTCENTER);
-	WRITE_STRING(FormatBuffer("%s\n", string));
+	WRITE_STRING(text);
 	MESSAGE_END();
 }
 
@@ -1347,23 +1426,26 @@ void ChartPrint(const char* format, ...)
 	char string[2048];
 
 	va_start(ap, format);
-	vsprintf(string, format, ap);
+	const int written = vsnprintf(string, sizeof(string), format, ap);
 	va_end(ap);
+	if (written < 0)
+		return;
 
 	if (IsDedicatedServer())
 	{
-		ServerPrint(string);
+		ServerPrint("%s", string);
 		return;
 	}
 
-	if (!g_sendMessage)
+	const int messageId = g_netMsg->GetId(NETMSG_TEXTMSG);
+	if (!g_sendMessage || messageId <= 0)
 		return;
 
-	cstrcat(string, "\n");
-
-	MESSAGE_BEGIN(MSG_BROADCAST, g_netMsg->GetId(NETMSG_TEXTMSG));
+	char text[191];
+	snprintf(text, sizeof(text), "%.189s\n", string);
+	MESSAGE_BEGIN(MSG_BROADCAST, messageId);
 	WRITE_BYTE(HUD_PRINTTALK);
-	WRITE_STRING(string);
+	WRITE_STRING(text);
 	MESSAGE_END();
 }
 
@@ -1376,24 +1458,27 @@ void ClientPrint(edict_t* ent, int dest, const char* format, ...)
 	char string[2048];
 
 	va_start(ap, format);
-	vsprintf(string, format, ap);
+	const int written = vsnprintf(string, sizeof(string) - 1, format, ap);
 	va_end(ap);
+	if (written < 0)
+		return;
 
+	const bool tagged = dest == print_withtag;
 	if (FNullEnt(ent) || ent == g_hostEntity)
 	{
-		if (dest & 0x3ff)
-			ServerPrint(string);
+		if (tagged)
+			ServerPrint("%s", string);
 		else
-			ServerPrintNoTag(string);
+			ServerPrintNoTag("%s", string);
 
 		return;
 	}
 
 	cstrcat(string, "\n");
 
-	if (dest & 0x3ff)
-		(*g_engfuncs.pfnClientPrintf) (ent, static_cast <PRINT_TYPE> (dest &= ~0x3ff), FormatBuffer("[E-BOT] %s", string));
-	else
+	if (tagged)
+		(*g_engfuncs.pfnClientPrintf) (ent, print_console, FormatBuffer("[E-BOT] %s", string));
+	else if (dest >= print_console && dest <= print_chat)
 		(*g_engfuncs.pfnClientPrintf) (ent, static_cast <PRINT_TYPE> (dest), string);
 
 }
@@ -1412,25 +1497,29 @@ bool IsLinux(void)
 void ServerCommand(const char* format, ...)
 {
 	va_list ap;
-	static char string[1024];
+	char string[1024];
 
 	// concatenate all the arguments in one string
 	va_start(ap, format);
-	vsprintf(string, format, ap);
+	const int written = vsnprintf(string, sizeof(string) - 1, format, ap);
 	va_end(ap);
+	if (written <= 0 || static_cast<size_t>(written) >= sizeof(string) - 1)
+		return;
 
-	SERVER_COMMAND(FormatBuffer("%s\n", string)); // execute command
+	string[written] = '\n';
+	string[written + 1] = '\0';
+	SERVER_COMMAND(string);
 }
 
 const char* GetEntityName(edict_t* entity)
 {
 	static char entityName[256];
-	if (FNullEnt(entity))
-		cstrcpy(entityName, "NULL");
+	if (FNullEnt(entity) || entity->free)
+		return "NULL";
 	else if (IsValidPlayer(entity))
-		cstrcpy(entityName, (char*)STRING(entity->v.netname));
+		snprintf(entityName, sizeof(entityName), "%s", STRING(entity->v.netname));
 	else
-		cstrcpy(entityName, (char*)STRING(entity->v.classname));
+		snprintf(entityName, sizeof(entityName), "%s", STRING(entity->v.classname));
 	return &entityName[0];
 }
 
@@ -1438,7 +1527,11 @@ const char* GetEntityName(edict_t* entity)
 const char* GetMapName(void)
 {
 	static char mapName[256];
-	cstrcpy(mapName, STRING(g_pGlobals->mapname));
+	if (g_pGlobals == nullptr || g_pGlobals->pStringBase == nullptr || g_pGlobals->mapname == 0)
+		return "";
+	const int length = snprintf(mapName, sizeof(mapName), "%s", STRING(g_pGlobals->mapname));
+	if (length < 0 || static_cast<size_t>(length) >= sizeof(mapName))
+		return "";
 
 	return &mapName[0]; // and return a pointer to it
 }
@@ -1457,11 +1550,6 @@ bool OpenConfig(const char* fileName, char* errorIfNotExists, File* outFile)
 	}
 
 	return true;
-}
-
-const char* GetWaypointDir(void)
-{
-	return FormatBuffer("%s/addons/ebot/waypoints/", GetModName());
 }
 
 // this function tells the engine that a new server command is being declared, in addition
@@ -1556,8 +1644,10 @@ void AddLogEntry(int logLevel, const char* format, ...)
 	char buffer[512] = { 0, }, levelString[32] = { 0, }, logLine[1024] = { 0, };
 
 	va_start(ap, format);
-	vsprintf(buffer, format, ap);
+	const int written = vsnprintf(buffer, sizeof(buffer), format, ap);
 	va_end(ap);
+	if (written < 0)
+		return;
 
 	switch (logLevel)
 	{
@@ -1578,33 +1668,37 @@ void AddLogEntry(int logLevel, const char* format, ...)
 		break;
 	}
 
-	sprintf(logLine, "%s%s", levelString, buffer);
+	snprintf(logLine, sizeof(logLine), "%s%s", levelString, buffer);
 	MOD_AddLogEntry(-1, logLine);
 }
 
 void MOD_AddLogEntry(int mod, char* format)
 {
-	char modName[32], logLine[1024] = { 0, }, buildVersionName[64];
-	uint16 mod_bV16[4];
-
-	if (mod == -1)
-	{
-		sprintf(modName, "E-BOT");
-		int buildVersion[4] = { PRODUCT_VERSION_DWORD };
-		for (int i = 0; i < 4; i++)
-			mod_bV16[i] = (uint16)buildVersion[i];
-	}
+	const char* modName = "E-BOT";
+	char buildVersionName[64];
+	const unsigned int mod_bV16[4] = { PRODUCT_VERSION_DWORD };
 
 	ServerPrintNoTag("[%s Log] %s", modName, format);
 
-	sprintf(buildVersionName, "%s_build_%u_%u_%u_%u.txt", modName,
+	snprintf(buildVersionName, sizeof(buildVersionName), "%s_build_%u_%u_%u_%u.txt", modName,
 		mod_bV16[0], mod_bV16[1], mod_bV16[2], mod_bV16[3]);
 
-	// if logs folder deleted, it will result a crash... so create it again before writing logs...
-	CreatePath(FormatBuffer("%s/addons/ebot/logs", GetModName()));
+	const char* modDir = GetModName();
+	if (IsNullString(modDir))
+		return;
+	char directory[MAX_PATH], logPath[MAX_PATH];
+	const int dirLength = snprintf(directory, sizeof(directory), "%s/addons/ebot/logs", modDir);
+	if (dirLength < 0 || static_cast<size_t>(dirLength) >= sizeof(directory))
+		return;
+	const int pathLength = snprintf(logPath, sizeof(logPath), "%s/%s", directory, buildVersionName);
+	if (pathLength < 0 || static_cast<size_t>(pathLength) >= sizeof(logPath))
+		return;
+	CreatePath(directory);
 
-	File checkLogFP(FormatBuffer("%s/addons/ebot/logs/%s", GetModName(), buildVersionName), "rb");
-	File fp(FormatBuffer("%s/addons/ebot/logs/%s", GetModName(), buildVersionName), "at");
+	File checkLogFP(logPath, "rb");
+	File fp(logPath, "at");
+	if (!fp.IsValid())
+		return;
 
 	if (!checkLogFP.IsValid())
 	{
@@ -1616,17 +1710,15 @@ void MOD_AddLogEntry(int mod, char* format)
 
 	checkLogFP.Close();
 
-	if (!fp.IsValid())
-		return;
-
-	time_t tickTime = time(&tickTime);
-	tm* time = localtime(&tickTime);
-
-	sprintf(logLine, "[%02d:%02d:%02d] %s", time->tm_hour, time->tm_min, time->tm_sec, format);
-	fp.Print("%s\n", logLine);
+	const time_t tickTime = time(nullptr);
+	const tm* timestamp = localtime(&tickTime);
+	if (timestamp != nullptr)
+		fp.Print("[%02d:%02d:%02d] %s\n", timestamp->tm_hour, timestamp->tm_min, timestamp->tm_sec, format);
+	else
+		fp.Print("%s\n", format);
 
 	if (mod != -1)
-		fp.Print("E-BOT Build: %d \n", PRODUCT_VERSION);
+		fp.Print("E-BOT Build: %s \n", PRODUCT_VERSION);
 
 	fp.Print("----------------------------- \n");
 	fp.Close();

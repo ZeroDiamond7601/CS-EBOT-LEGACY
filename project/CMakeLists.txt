@@ -2,32 +2,16 @@ cmake_minimum_required(VERSION 3.5.1)
 
 project(EBOT)
 
-# Set clang++ as the default C++ compiler if available
-find_program(CMAKE_CXX_COMPILER clang++)
-if(CMAKE_CXX_COMPILER)
-    message(STATUS "Found Clang++: ${CMAKE_CXX_COMPILER} and using it as default C++ compiler")
-    set(CMAKE_CXX_COMPILER clang++)
-else()
-    message(STATUS "Clang++ not found using default C++ compiler, this might cause E-Bot crashes")
-endif()
-
-# Set clang as the default C compiler if available
-find_program(CMAKE_C_COMPILER clang)
-if(CMAKE_C_COMPILER)
-    message(STATUS "Found Clang: ${CMAKE_C_COMPILER} and using it as default C compiler")
-    set(CMAKE_C_COMPILER clang)
-else()
-    message(STATUS "Clang not found using default C compiler, this might cause E-Bot crashes")
-endif()
-
 # Set build type and library suffix
-set(CMAKE_BUILD_TYPE Release)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release)
+endif()
 set(CMAKE_SHARED_LIBRARY_SUFFIX ".so")
 
 # Set compiler flags
 set(CMAKE_CXX_STANDARD 11)
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -m32 -O2")
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -w -m32 -mmmx -msse -msse2 -mfpmath=sse -O2 -fvisibility=hidden -fno-exceptions -fno-rtti -Wno-parentheses -pipe -mtune=generic -fomit-frame-pointer -fvisibility-inlines-hidden")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -m32 -mmmx -msse -msse2 -mfpmath=sse -O2 -fvisibility=hidden -fno-exceptions -fno-rtti -Werror=return-type -pipe -mtune=generic -fno-omit-frame-pointer -fvisibility-inlines-hidden")
 set(CMAKE_CXX_LINK_FLAGS "${CMAKE_CXX_LINK_FLAGS} -m32")
 
 # Set output directory for the library

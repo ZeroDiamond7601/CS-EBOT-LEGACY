@@ -154,8 +154,7 @@ enum Team
 enum ClientFlags
 {
 	CFLAG_USED = (1 << 0),
-	CFLAG_ALIVE = (1 << 1),
-	CFLAG_OWNER = (1 << 2)
+	CFLAG_ALIVE = (1 << 1)
 };
 
 // radio messages
@@ -524,37 +523,34 @@ public:
 	explicit PathNode(void) = default;
 	~PathNode(void)
 	{
-		delete m_path;
-		m_path = nullptr;
+		free(m_path);
 	}
 
 public:
-	uint32_t& Next(void)
+	int Next(void) const
 	{
 		return At(1);
 	}
 
-	uint32_t& First(void)
+	int First(void) const
 	{
 		return At(0);
 	}
 
-	uint32_t& Last(void)
+	int Last(void) const
 	{
-		return At(Length() - 1);
+		return IsEmpty() ? -1 : static_cast<int>(m_path[m_length - 1]);
 	}
 
-	uint32_t& At(const size_t index)
+	int At(const size_t index) const
 	{
-		if (m_path == nullptr)
-			return m_cursor;
-
-		return m_path[m_cursor + index];
+		return index < Length() ? static_cast<int>(m_path[m_cursor + index]) : -1;
 	}
 
 	void Shift(void)
 	{
-		m_cursor++;
+		if (!IsEmpty())
+			++m_cursor;
 	}
 
 	void Reverse(void)
@@ -578,7 +574,7 @@ public:
 
 	bool HasNext(void) const
 	{
-		return Length() > m_cursor;
+		return Length() > 1;
 	}
 
 	bool IsEmpty(void) const
@@ -586,44 +582,34 @@ public:
 		return !Length();
 	}
 
-	void Add(const int waypoint)
+	bool Add(const int waypoint)
 	{
 		if (waypoint < 0)
-			return;
+			return false;
 
-		if (m_length >= m_capacity)
-		{
-			m_capacity = m_length * 2;
-			if (m_path != nullptr)
-				m_path = static_cast<uint32_t*>(realloc(m_path, m_capacity * sizeof(uint32_t)));
-			else
-				m_path = new(std::nothrow) uint32_t[m_capacity];
-		}
-
-		if (m_path == nullptr)
-			return;
-
+		if (m_length == m_capacity)
+			Init(m_capacity == 0 ? 64 : m_capacity * 2);
+		if (m_length == m_capacity)
+			return false;
 		m_path[m_length++] = waypoint;
+		return true;
 	}
 
 	void Clear(void)
 	{
 		m_cursor = 0;
 		m_length = 0;
-		if (m_path != nullptr)
-			m_path[0] = 0;
 	}
 
 	void Init(const size_t length)
 	{
-		while (m_path == nullptr)
+		if (length <= m_capacity)
+			return;
+		if (auto* path = static_cast<uint32_t*>(realloc(m_path, length * sizeof(uint32_t))))
 		{
-			m_path = new(std::nothrow) uint32_t[length];
-			if (m_path != nullptr)
-				break;
+			m_path = path;
+			m_capacity = length;
 		}
-		
-		m_capacity = length;
 	}
 };
 
@@ -726,6 +712,7 @@ struct Clients
 	Vector getWpOrigin;
 
 	int index; // client index
+	int serial; // engine edict generation
 };
 
 // bot creation tab
@@ -735,6 +722,7 @@ struct CreateItem
 	int team;
 	int member;
 	int personality;
+	bool scheduled;
 	String name;
 };
 
@@ -828,148 +816,182 @@ class Bot
 	friend class BotControl;
 
 private:
-	unsigned int m_states; // sensing bitstates
+	int m_edictSerial{};
+	int m_registeredNameIndex{-1};
+	bool m_clientAccepted{};
+	unsigned int m_states{}; // sensing bitstates
 	Array <TaskItem> m_tasks; // pointer to active tasks/schedules
+	TaskItem m_defaultTask{};
 
-	float m_moveSpeed; // current speed forward/backward
-	float m_strafeSpeed; // current speed sideways
-	float m_tempstrafeSpeed; // temp speed sideways
-	float m_minSpeed; // minimum speed in normal mode
-	float m_oldCombatDesire; // holds old desire for filtering
+	float m_moveSpeed{}; // current speed forward/backward
+	float m_strafeSpeed{}; // current speed sideways
+	float m_tempstrafeSpeed{}; // temp speed sideways
+	float m_minSpeed{}; // minimum speed in normal mode
+	float m_oldCombatDesire{}; // holds old desire for filtering
 
-	bool m_isLeader; // bot is leader of his team
-	bool m_checkTerrain; // check for terrain
-	bool m_moveToC4; // ct is moving to bomb
+	bool m_isLeader{}; // bot is leader of his team
+	bool m_checkTerrain{}; // check for terrain
+	bool m_moveToC4{}; // ct is moving to bomb
 
-	float m_prevTime; // time previously checked movement speed
-	float m_prevSpeed; // speed some frames before
-	Vector m_prevOrigin; // origin some frames before
-	Vector m_prevVelocity; // velocity some frames before
+	float m_prevTime{}; // time previously checked movement speed
+	float m_prevSpeed{}; // speed some frames before
+	Vector m_prevOrigin{}; // origin some frames before
+	Vector m_prevVelocity{}; // velocity some frames before
 
-	int m_messageQueue[32]; // stack for messages
-	char m_tempStrings[512]; // space for strings (say text...)
-	char m_lastStrings[161]; // for block looping same text
-	edict_t* m_lastChatEnt; // for block looping message from same bot
-	int m_radioSelect; // radio entry
-	float m_chatterTimer; // chatter timer
-	ChatterMessage m_lastChatterMessage; // for block looping same line...
+	int m_messageQueue[32]{}; // stack for messages
+	char m_tempStrings[512]{}; // space for strings (say text...)
+	char m_lastStrings[161]{}; // for block looping same text
+	edict_t* m_lastChatEnt{}; // for block looping message from same bot
+	int m_radioSelect{}; // radio entry
+	float m_chatterTimer{}; // chatter timer
+	ChatterMessage m_lastChatterMessage{}; // for block looping same line...
 
-	float m_blindRecognizeTime; // time to recognize enemy
-	float m_itemCheckTime; // time next search for items needs to be done
-	PickupType m_pickupType; // type of entity which needs to be used/picked up
-	Vector m_breakable; // origin of breakable
-	Vector m_lastDamageOrigin; // last damage origin
+	float m_blindRecognizeTime{}; // time to recognize enemy
+	float m_itemCheckTime{}; // time next search for items needs to be done
+	PickupType m_pickupType{}; // type of entity which needs to be used/picked up
+	Vector m_breakable{}; // origin of breakable
+	Vector m_lastDamageOrigin{}; // last damage origin
 
-	edict_t* m_pickupItem; // pointer to entity of item to use/pickup
-	edict_t* m_itemIgnore; // pointer to entity to ignore for pickup
-	edict_t* m_breakableEntity; // pointer to breakable entity
+	edict_t* m_pickupItem{}; // pointer to entity of item to use/pickup
+	edict_t* m_itemIgnore{}; // pointer to entity to ignore for pickup
+	edict_t* m_breakableEntity{}; // pointer to breakable entity
 
-	float m_timeDoorOpen; // time to next door open check
-	float m_lastChatTime; // time bot last chatted
-	float m_timeLogoSpray; // time bot last spray logo
-	float m_knifeAttackTime; // time to rush with knife (at the beginning of the round)
-	bool m_defendedBomb; // defend action issued
+	float m_timeDoorOpen{}; // time to next door open check
+	float m_lastChatTime{}; // time bot last chatted
+	float m_timeLogoSpray{}; // time bot last spray logo
+	float m_knifeAttackTime{}; // time to rush with knife (at the beginning of the round)
+	bool m_defendedBomb{}; // defend action issued
 
-	float m_damageTime; // tweak for zombie bots
-	float m_askCheckTime; // time to ask team
-	float m_collideTime; // time last collision
-	float m_firstCollideTime; // time of first collision
-	float m_probeTime; // time of probing different moves
-	float m_lastCollTime; // time until next collision check
-	int m_collisionProbeBits; // bits of possible collision moves
-	int m_collideMoves[3]; // sorted array of movements
-	int m_collStateIndex; // index into collide moves
-	CollisionState m_collisionState; // collision State
+	float m_damageTime{}; // tweak for zombie bots
+	float m_askCheckTime{}; // time to ask team
+	float m_collideTime{}; // time last collision
+	float m_firstCollideTime{}; // time of first collision
+	float m_probeTime{}; // time of probing different moves
+	float m_lastCollTime{}; // time until next collision check
+	int m_collisionProbeBits{}; // bits of possible collision moves
+	int m_collideMoves[3]{}; // sorted array of movements
+	int m_collStateIndex{}; // index into collide moves
+	CollisionState m_collisionState{}; // collision State
 
-	Path m_waypoint; // current waypoint pointer
+	Path m_waypoint{}; // current waypoint pointer
 	PathNode m_navNode; // pointer to current node from path
-	uint8_t m_visibility; // visibility flags
 
-	int m_cachedWaypointIndex; // for zombies
-	int m_currentWaypointIndex; // current waypoint index
-	int m_travelStartIndex; // travel start index to double jump action
-	int m_prevWptIndex; // previous waypoint indices from waypoint find
-	int m_waypointFlags; // current waypoint flags
-	int m_loosedBombWptIndex; // nearest to loosed bomb waypoint
+	enum class LocalAction { Hold, Explore, Pursue, Search, Retreat };
+	struct LocalNavigation
+	{
+		bool active{};
+		bool hasSafeOrigin{};
+		int enemySerial{};
+		int detourSide{};
+		float nextScan{};
+		float nextGraphCheck{};
+		float seenUntil{};
+		float nextExplore{};
+		float nextProgressCheck{};
+		float backtrackUntil{};
+		Vector lastSeen{};
+		Vector moveDirection{};
+		Vector exploreDirection{};
+		Vector progressOrigin{};
+		Vector safeOrigin{};
+		LocalAction action{LocalAction::Hold};
+	} m_localNavigation;
 
-	unsigned short m_currentTravelFlags; // connection flags like jumping
-	bool m_jumpFinished; // has bot finished jumping
-	float m_navTimeset; // time waypoint chosen by Bot
+	bool UpdateLocalNavigationMode(void);
+	void ResetLocalNavigation(void);
+	void ThinkLocalNavigation(void);
+	void PrepareLocalMovement(void);
+	void ScanLocalOpponents(float now);
+	bool IsLocalOpponent(edict_t* entity);
+	bool CanStepLocally(const Vector& direction, float distance);
+	void SetLocalAction(LocalAction action, const char* reason);
+	uint8_t m_visibility{}; // visibility flags
 
-	unsigned int m_aimFlags; // aiming conditions
-	Vector m_lookAt; // vector bot should look at
-	Vector m_lookAtCache; // cache for look at
-	Vector m_throw; // origin of waypoint to throw grenades
-	Vector m_idealAngles; // ideal aim angles
-	float m_lookYawVel; // look yaw velocity
-	float m_lookPitchVel; // look pich velocity
+	int m_cachedWaypointIndex{}; // for zombies
+	int m_currentWaypointIndex{}; // current waypoint index
+	int m_travelStartIndex{}; // travel start index to double jump action
+	int m_prevWptIndex{}; // previous waypoint indices from waypoint find
+	int m_waypointFlags{}; // current waypoint flags
+	int m_loosedBombWptIndex{}; // nearest to loosed bomb waypoint
 
-	Vector m_enemyOrigin; // target origin chosen for shooting
-	Vector m_grenade; // calculated vector for grenades
-	Vector m_entity; // origin of entities like buttons etc.
-	Vector m_camp; // aiming vector when camping.
+	unsigned short m_currentTravelFlags{}; // connection flags like jumping
+	bool m_jumpFinished{}; // has bot finished jumping
+	float m_navTimeset{}; // time waypoint chosen by Bot
 
-	bool m_wantsToFire; // bot needs consider firing
+	unsigned int m_aimFlags{}; // aiming conditions
+	Vector m_lookAt{}; // vector bot should look at
+	Vector m_lookAtCache{}; // cache for look at
+	Vector m_throw{}; // origin of waypoint to throw grenades
+	Vector m_idealAngles{}; // ideal aim angles
+	float m_lookYawVel{}; // look yaw velocity
+	float m_lookPitchVel{}; // look pich velocity
 
-	float m_followWaitTime; // wait to follow time
-	edict_t* m_targetEntity; // the entity that the bot is trying to reach
-	edict_t* m_hostages[Const_MaxHostages]; // pointer to used hostage entities
+	Vector m_enemyOrigin{}; // target origin chosen for shooting
+	Vector m_grenade{}; // calculated vector for grenades
+	Vector m_entity{}; // origin of entities like buttons etc.
+	Vector m_camp{}; // aiming vector when camping.
 
-	Vector m_moveTargetOrigin; // ...
-	Vector m_lastWallOrigin; // for better zombie avoiding
+	bool m_wantsToFire{}; // bot needs consider firing
 
-	bool m_isStuck; // bot is stuck
-	bool m_isReloading; // bot is reloading a gun
-	int m_reloadState; // current reload state
-	int m_voicePitch; // bot voice pitch
-	bool m_isZombieBot; // checks bot if zombie
-	bool m_zombiePush; // we must push???
+	float m_followWaitTime{}; // wait to follow time
+	edict_t* m_targetEntity{}; // the entity that the bot is trying to reach
+	edict_t* m_hostages[Const_MaxHostages]{}; // pointer to used hostage entities
 
-	bool m_duckDefuse; // should or not bot duck to defuse bomb
-	float m_duckDefuseCheckTime; // time to check for ducking for defuse
+	Vector m_moveTargetOrigin{}; // ...
+	Vector m_lastWallOrigin{}; // for better zombie avoiding
 
-	float m_msecVal; // same
-	float m_msecInterval; // used for leon hartwig's method for msec calculation
-	float m_impulse;
+	bool m_isStuck{}; // bot is stuck
+	bool m_isReloading{}; // bot is reloading a gun
+	int m_reloadState{}; // current reload state
+	int m_voicePitch{}; // bot voice pitch
+	bool m_isZombieBot{}; // checks bot if zombie
+	bool m_zombiePush{}; // we must push???
 
-	float m_aimInterval;
-	float m_lastAimTime;
-	float m_frameInterval; // bot's frame interval
-	float m_lastThinkTime; // time bot last thinked
-	float m_thinkDelay; // delay for bot think
+	bool m_duckDefuse{}; // should or not bot duck to defuse bomb
+	float m_duckDefuseCheckTime{}; // time to check for ducking for defuse
 
-	float m_reloadCheckTime; // time to check reloading
-	float m_zoomCheckTime; // time to check zoom again
-	float m_shieldCheckTime; // time to check shiled drawing again
-	float m_grenadeCheckTime; // time to check grenade usage
+	float m_msecVal{}; // same
+	float m_msecInterval{}; // used for leon hartwig's method for msec calculation
+	float m_impulse{};
 
-	bool m_checkKnifeSwitch; // is time to check switch to knife action
-	bool m_checkWeaponSwitch; // is time to check weapon switch
-	bool m_isUsingGrenade; // bot currently using grenade??
+	float m_aimInterval{};
+	float m_lastAimTime{};
+	float m_frameInterval{}; // bot's frame interval
+	float m_lastThinkTime{}; // time bot last thinked
+	float m_thinkDelay{}; // delay for bot think
 
-	uint8_t m_combatStrafeDir; // direction to strafe
-	uint8_t m_fightStyle; // combat style to use
-	float m_lastFightStyleCheck; // time checked style
-	float m_strafeSetTime; // time strafe direction was set
+	float m_reloadCheckTime{}; // time to check reloading
+	float m_zoomCheckTime{}; // time to check zoom again
+	float m_shieldCheckTime{}; // time to check shiled drawing again
+	float m_grenadeCheckTime{}; // time to check grenade usage
 
-	float m_timeCamping; // time to camp
-	int m_campDirection; // camp Facing direction
-	float m_nextCampDirTime; // time next camp direction change
-	int m_campButtons; // buttons to press while camping
+	bool m_checkKnifeSwitch{}; // is time to check switch to knife action
+	bool m_checkWeaponSwitch{}; // is time to check weapon switch
+	bool m_isUsingGrenade{}; // bot currently using grenade??
 
-	float m_duckTime; // time to duck
-	float m_jumpTime; // time last jump happened
-	float m_soundUpdateTime; // time to update the sound
-	float m_heardSoundTime; // last time noise is heard
-	float m_buttonPushTime; // time to push the button
+	uint8_t m_combatStrafeDir{}; // direction to strafe
+	uint8_t m_fightStyle{}; // combat style to use
+	float m_lastFightStyleCheck{}; // time checked style
+	float m_strafeSetTime{}; // time strafe direction was set
 
-	Vector m_moveAngles; // bot move angles
-	bool m_moveToGoal; // bot currently moving to goal??
-	float m_playerTargetTime; // time last targeting
+	float m_timeCamping{}; // time to camp
+	int m_campDirection{}; // camp Facing direction
+	float m_nextCampDirTime{}; // time next camp direction change
+	int m_campButtons{}; // buttons to press while camping
 
-	float m_checkCampPointTime; // zombie stuff
-	int m_zhCampPointIndex; // zombie camp index
-	int m_myMeshWaypoint; // human mesh index
+	float m_duckTime{}; // time to duck
+	float m_jumpTime{}; // time last jump happened
+	float m_soundUpdateTime{}; // time to update the sound
+	float m_heardSoundTime{}; // last time noise is heard
+	float m_buttonPushTime{}; // time to push the button
+
+	Vector m_moveAngles{}; // bot move angles
+	bool m_moveToGoal{}; // bot currently moving to goal??
+	float m_playerTargetTime{}; // time last targeting
+
+	float m_checkCampPointTime{}; // zombie stuff
+	int m_zhCampPointIndex{}; // zombie camp index
+	int m_myMeshWaypoint{}; // human mesh index
 
 	void SwitchChatterIcon(bool show);
 	void BotAI(void);
@@ -986,7 +1008,7 @@ private:
 	void CheckMessageQueue(void);
 	void CheckRadioCommands(void);
 	void CheckReload(void);
-	void CheckBurstMode(float distance);
+	void CheckBurstMode(float distanceSquared);
 
 	int CheckMaxClip(int weaponId, int* weaponIndex);
 
@@ -1042,7 +1064,7 @@ private:
 	bool ItemIsVisible(Vector dest, char* itemName);
 	bool LastEnemyShootable(void);
 	bool IsBehindSmokeClouds(edict_t* ent);
-	void TaskNormal(int i, int destIndex, Vector src);
+	void TaskNormal();
 	void RunTask(void);
 	void ApplyTaskFilters(void);
 
@@ -1076,7 +1098,7 @@ private:
 	void CommandTeam(void);
 	void CombatFight(void);
 	bool IsWeaponBadInDistance(int weaponIndex, float distance);
-	bool DoFirePause(float distance);
+	bool DoFirePause(float distanceSquared);
 	bool LookupEnemy(void);
 	void FireWeapon(void);
 	void FocusEnemy(void);
@@ -1111,139 +1133,142 @@ private:
 	void CalculatePing(void);
 
 public:
-	entvars_t* pev;
+	entvars_t* pev{};
 
-	int m_wantedTeam; // player team bot wants select
-	int m_wantedClass; // player model bot wants to select
-	int m_difficulty; // bot difficulty
-	int m_basePingLevel; // base ping level for randomizing
+	int m_wantedTeam{}; // player team bot wants select
+	int m_wantedClass{}; // player model bot wants to select
+	int m_difficulty{}; // bot difficulty
+	int m_basePingLevel{}; // base ping level for randomizing
 
-	int m_skill; // bots play skill
-	int m_moneyAmount; // amount of money in bot's bank
+	int m_skill{}; // bots play skill
+	int m_moneyAmount{}; // amount of money in bot's bank
 
-	Personality m_personality;
-	float m_spawnTime; // time this bot spawned
-	float m_timeTeamOrder; // time of last radio command
+	Personality m_personality{};
+	float m_spawnTime{}; // time this bot spawned
+	float m_timeTeamOrder{}; // time of last radio command
 
-	bool m_isVIP; // bot is vip?
-	bool m_isBomber; // bot is bomber?
-	bool m_bIsDefendingTeam; // bot in defending team on this map
+	bool m_isVIP{}; // bot is vip?
+	bool m_isBomber{}; // bot is bomber?
+	bool m_bIsDefendingTeam{}; // bot in defending team on this map
 
-	edict_t* m_avoid; // higher priority player we need to make way for
+	edict_t* m_avoid{}; // higher priority player we need to make way for
 
-	int m_startAction; // team/class selection state
-	int m_retryJoin;
-	int m_team; // bot's team
-	int m_index; // bot's index
-	bool m_isAlive; // has the player been killed or has he just respawned
-	bool m_notStarted; // team/class not chosen yet
+	int m_startAction{}; // team/class selection state
+	int m_retryJoin{};
+	int m_team{}; // bot's team
+	int m_index{}; // bot's index
+	bool m_isAlive{}; // has the player been killed or has he just respawned
+	bool m_notStarted{}; // team/class not chosen yet
 
-	int m_voteMap; // number of map to vote for
-	int m_logotypeIndex; // index for logotype
+	int m_voteMap{}; // number of map to vote for
+	int m_logotypeIndex{}; // index for logotype
 
-	bool m_inBombZone; // bot in the bomb zone or not
-	int m_buyState; // current Count in Buying
-	float m_nextBuyTime; // next buy time
+	bool m_inBombZone{}; // bot in the bomb zone or not
+	int m_buyState{}; // current Count in Buying
+	float m_nextBuyTime{}; // next buy time
 
-	bool m_inBuyZone; // bot currently in buy zone
-	bool m_inVIPZone; // bot in the vip satefy zone
-	bool m_buyingFinished; // done with buying
-	bool m_hasDefuser; // does bot has defuser
-	bool m_hasProgressBar; // has progress bar on a HUD
-	bool m_jumpReady; // is double jump ready
-	bool m_canChooseAimDirection; // can choose aiming direction
+	bool m_inBuyZone{}; // bot currently in buy zone
+	bool m_inVIPZone{}; // bot in the vip satefy zone
+	bool m_buyingFinished{}; // done with buying
+	bool m_hasDefuser{}; // does bot has defuser
+	bool m_hasProgressBar{}; // has progress bar on a HUD
+	bool m_jumpReady{}; // is double jump ready
+	bool m_canChooseAimDirection{}; // can choose aiming direction
 
-	float m_blindTime; // time when bot is blinded
-	float m_blindMoveSpeed; // mad speeds when bot is blind
-	float m_blindSidemoveSpeed; // mad side move speeds when bot is blind
-	int m_blindButton; // buttons bot press, when blind
-	int m_blindCampPoint; // blind action
+	float m_blindTime{}; // time when bot is blinded
+	float m_blindMoveSpeed{}; // mad speeds when bot is blind
+	float m_blindSidemoveSpeed{}; // mad side move speeds when bot is blind
+	int m_blindButton{}; // buttons bot press, when blind
+	int m_blindCampPoint{}; // blind action
 
-	edict_t* m_doubleJumpEntity; // pointer to entity that request double jump
-	edict_t* m_radioEntity; // pointer to entity issuing a radio command
-	int m_radioOrder; // actual command
+	edict_t* m_doubleJumpEntity{}; // pointer to entity that request double jump
+	edict_t* m_radioEntity{}; // pointer to entity issuing a radio command
+	int m_radioOrder{}; // actual command
 
-	float m_duckForJump; // is bot needed to duck for double jump
-	float m_baseAgressionLevel; // base aggression level (on initializing)
-	float m_baseFearLevel; // base fear level (on initializing)
-	float m_agressionLevel; // dynamic aggression level (in game)
-	float m_fearLevel; // dynamic fear level (in game)
-	float m_nextEmotionUpdate; // next time to sanitize emotions
+	float m_duckForJump{}; // is bot needed to duck for double jump
+	float m_baseAgressionLevel{}; // base aggression level (on initializing)
+	float m_baseFearLevel{}; // base fear level (on initializing)
+	float m_agressionLevel{}; // dynamic aggression level (in game)
+	float m_fearLevel{}; // dynamic fear level (in game)
+	float m_nextEmotionUpdate{}; // next time to sanitize emotions
 
-	int m_actMessageIndex; // current processed message
-	int m_pushMessageIndex; // offset for next pushed message
+	int m_actMessageIndex{}; // current processed message
+	int m_pushMessageIndex{}; // offset for next pushed message
 
-	int m_prevGoalIndex; // holds destination goal waypoint
-	int m_chosenGoalIndex; // used for experience, same as above
+	int m_prevGoalIndex{}; // holds destination goal waypoint
+	int m_chosenGoalIndex{}; // used for experience, same as above
 
-	Vector m_waypointOrigin; // origin of waypoint
-	Vector m_destOrigin; // origin of move destination
-	Vector m_bestOrigin; // origin of move destination
-	Vector m_position; // position to move to in move to position task
-	Vector m_doubleJumpOrigin; // origin of double jump
-	Vector m_lastBombPosition; // origin of last remembered bomb position
-	Vector m_goalaimposition; // goal aim position for tracking
-	Vector m_campposition; // camping position
+	Vector m_waypointOrigin{}; // origin of waypoint
+	Vector m_destOrigin{}; // origin of move destination
+	Vector m_bestOrigin{}; // origin of move destination
+	Vector m_position{}; // position to move to in move to position task
+	Vector m_doubleJumpOrigin{}; // origin of double jump
+	Vector m_lastBombPosition{}; // origin of last remembered bomb position
+	Vector m_goalaimposition{}; // goal aim position for tracking
+	Vector m_campposition{}; // camping position
 
-	float m_viewDistance; // current view distance
-	float m_maxViewDistance; // maximum view distance
-	Vector m_lastEnemyOrigin; // vector to last enemy origin
-	SayText m_sayTextBuffer; // holds the index & the actual message of the last unprocessed text message of a player
-	BurstMode m_weaponBurstMode; // bot using burst mode? (famas/glock18, but also silencer mode)
+	float m_viewDistance{}; // current view distance
+	float m_maxViewDistance{}; // maximum view distance
+	Vector m_lastEnemyOrigin{}; // vector to last enemy origin
+	SayText m_sayTextBuffer{}; // holds the index & the actual message of the last unprocessed text message of a player
+	BurstMode m_glockBurstMode{};
+	BurstMode m_famasBurstMode{};
 
-	int m_pingOffset[2]; // offset for faking pings
-	int m_ping[3]; // bots pings in scoreboard
-	float m_trackTime; // more realistic aim
-	Vector m_tempAim; // A++
-	Vector m_tempVel; // C
+	int m_pingOffset[2]{}; // offset for faking pings
+	int m_ping[3]{}; // bots pings in scoreboard
+	float m_trackTime{}; // more realistic aim
+	Vector m_tempAim{}; // A++
+	Vector m_tempVel{}; // C
 
-	edict_t* m_enemy; // pointer to enemy entity
-	float m_enemyUpdateTime; // time to check for new enemies
-	float m_enemyReachableTimer; // time to recheck if Enemy reachable
-	bool m_isEnemyReachable; // direct line to enemy
+	edict_t* m_enemy{}; // pointer to enemy entity
+	float m_enemyUpdateTime{}; // time to check for new enemies
+	float m_enemyReachableTimer{}; // time to recheck if Enemy reachable
+	bool m_isEnemyReachable{}; // direct line to enemy
 
-	edict_t* m_moveTargetEntity; // target entity for move
+	edict_t* m_moveTargetEntity{}; // target entity for move
 
-	float m_seeEnemyTime; // time bot sees enemy
-	float m_enemySurpriseTime; // time of surprise
-	float m_idealReactionTime; // time of base reaction
-	float m_actualReactionTime; // time of current reaction time
-	float m_radiotimer; // a timer for radio call
-	float m_randomattacktimer; // a timer for make bots random attack with knife like humans
-	float m_itaimstart; // aim start time
-	float m_slowthinktimer; // slow think timer
-	float m_maxhearrange; // maximum range for hearing enemy
-	float m_aimStopTime; // feel like playing on a phone
-	float m_stayTime; // stay time (for simulate server)
-	float m_connectTime; // for fake query
+	float m_seeEnemyTime{}; // time bot sees enemy
+	float m_enemySurpriseTime{}; // time of surprise
+	float m_idealReactionTime{}; // time of base reaction
+	float m_actualReactionTime{}; // time of current reaction time
+	float m_radiotimer{}; // a timer for radio call
+	float m_randomattacktimer{}; // a timer for make bots random attack with knife like humans
+	float m_itaimstart{}; // aim start time
+	float m_slowthinktimer{}; // slow think timer
+	float m_maxhearrange{}; // maximum range for hearing enemy
+	float m_aimStopTime{}; // feel like playing on a phone
+	float m_stayTime{}; // stay time (for simulate server)
+	bool m_kickPending{};
+	bool m_saveNameOnDisconnect{};
+	float m_connectTime{}; // for fake query
 
-	int m_checkEnemyNum; // check enemy num idk
-	int m_numFriendsLeft; // number of friends alive
-	int m_numEnemiesLeft; // number of enemies alive
+	int m_checkEnemyNum{}; // check enemy num idk
+	int m_numFriendsLeft{}; // number of friends alive
+	int m_numEnemiesLeft{}; // number of enemies alive
 
-	int m_heuristic;
-	bool m_isSlowThink; // bool for check is slow think? (every second)
-	bool m_2dH;
+	int m_heuristic{};
+	bool m_isSlowThink{}; // bool for check is slow think? (every second)
+	bool m_2dH{};
 
-	edict_t* m_lastEnemy; // pointer to last enemy entity
-	edict_t* m_lastVictim; // pointer to killed entity
-	edict_t* m_trackingEdict; // pointer to last tracked player when camping/hiding
+	edict_t* m_lastEnemy{}; // pointer to last enemy entity
+	edict_t* m_lastVictim{}; // pointer to killed entity
+	edict_t* m_trackingEdict{}; // pointer to last tracked player when camping/hiding
 
-	float m_timeNextTracking; // time waypoint index for tracking player is recalculated
-	float m_firePause; // time to pause firing
-	float m_shootTime; // time to shoot
-	float m_weaponSelectDelay; // delay for reload
+	float m_timeNextTracking{}; // time waypoint index for tracking player is recalculated
+	float m_firePause{}; // time to pause firing
+	float m_shootTime{}; // time to shoot
+	float m_weaponSelectDelay{}; // delay for reload
 
-	int m_lastDamageType; // stores last damage
-	int m_currentWeapon; // one current weapon for each bot
-	int m_ammoInClip[Const_MaxWeapons]; // ammo in clip for each weapons
-	int m_ammo[MAX_AMMO_SLOTS]; // total ammo amounts
+	int m_lastDamageType{}; // stores last damage
+	int m_currentWeapon{}; // one current weapon for each bot
+	int m_ammoInClip[Const_MaxWeapons]{}; // ammo in clip for each weapons
+	int m_ammo[MAX_AMMO_SLOTS]{}; // total ammo amounts
 
-	edict_t* m_allEnemy[checkEnemyNum];
-	float m_allEnemyDistance[checkEnemyNum];
+	edict_t* m_allEnemy[checkEnemyNum]{};
+	float m_allEnemyDistance[checkEnemyNum]{};
 
-	edict_t* m_checkEnemy[checkEnemyNum];
-	float m_checkEnemyDistance[checkEnemyNum];
+	edict_t* m_checkEnemy[checkEnemyNum]{};
+	float m_checkEnemyDistance[checkEnemyNum]{};
 
 	Bot(edict_t* bot, int skill, int personality, int team, int member);
 	~Bot(void);
@@ -1251,7 +1276,7 @@ public:
 	int GetAmmo(void);
 	inline int GetAmmoInClip(void) { return m_ammoInClip[m_currentWeapon]; }
 
-	inline edict_t* GetEntity(void) { return ENT(pev); };
+	inline edict_t* GetEntity(void) { return pev != nullptr ? ENT(pev) : nullptr; };
 	inline EOFFSET GetOffset(void) { return OFFSET(pev); };
 	inline int GetIndex(void) { return ENTINDEX(GetEntity()); };
 
@@ -1295,7 +1320,7 @@ public:
 	void PlayChatterMessage(ChatterMessage message);
 
 	void Kill(void);
-	void Kick(void);
+	void Kick(bool adjustQuota = true);
 	void ResetDoubleJumpState(void);
 	void MoveToVector(Vector to);
 	int FindLoosedBomb(void);
@@ -1321,12 +1346,24 @@ class BotControl : public Singleton <BotControl>
 private:
 	Array <CreateItem> m_creationTab; // bot creation tab
 	float m_maintainTime; // time to maintain bot creation quota
+	float m_lastBotJoin{-1.0f};
+	int m_localUpdateStart{};
+	float m_nextJoin{};
+	float m_nextDeparture{};
+	float m_stayMin{120.0f};
+	float m_stayMax{3600.0f};
+	bool m_randomPopulationActive{};
+	bool m_invalidStayBounds{};
+	Bot* m_frameBot{};
+	std::unique_ptr<Bot> m_retiredFrameBot;
+	void RetireBot(Bot* bot);
+	bool QueueBot(const String& name, int skill, int personality, int team, int member, bool scheduled = false);
 	int m_lastWinner; // the team who won previous round
 	int m_roundCount; // rounds passed
 	bool m_economicsGood[2]; // is team able to buy anything
 
 protected:
-	int CreateBot(String name, int skill, int personality, int team, int member);
+	int CreateBot(String name, int skill, int personality, int team, int member, bool scheduled = false);
 
 public:
 	Bot* m_bots[32]; // all available bots
@@ -1336,7 +1373,7 @@ public:
 	BotControl(void);
 	~BotControl(void);
 
-	bool EconomicsValid(int team) { return m_economicsGood[team]; }
+	bool EconomicsValid(int team) { return team >= 0 && team < ARRAYSIZE_HLSDK(m_economicsGood) && m_economicsGood[team]; }
 
 	int GetLastWinner(void) const { return m_lastWinner; }
 	void SetLastWinner(int winner) { m_lastWinner = winner; }
@@ -1362,18 +1399,18 @@ public:
 	void FillServer(int selection, int personality = PERSONALITY_NORMAL, int skill = -1, int numToAdd = -1);
 
 	void RemoveAll(void);
-	void RemoveRandom(void);
+	void RemoveRandom(bool adjustQuota = true);
 	void RemoveFromTeam(Team team, bool removeAll = false);
 	void RemoveMenu(edict_t* ent, int selection);
 	void KillAll(int team = -1);
 	void MaintainBotQuota(void);
 	void InitQuota(void);
+	void InvalidateWaypointRoutes(void);
 
 	void ListBots(void);
 	void SetWeaponMode(int selection);
 	void CheckTeamEconomics(int team);
 
-	int AddBotAPI(const String& name, int skill, int team);
 
 	static void CallGameEntity(entvars_t* vars);
 };
@@ -1382,21 +1419,26 @@ public:
 class NetworkMsg : public Singleton <NetworkMsg>
 {
 private:
+	enum class FieldType { Integer, Real, String };
 	Bot* m_bot;
 	int m_state;
 	int m_message;
 	int m_registerdMessages[NETMSG_NUM];
+	void Execute(FieldType field, int value, const char* text);
 
 public:
 	NetworkMsg(void);
 	~NetworkMsg(void) {};
 
-	void Execute(void* p);
+	void Execute(int value) { Execute(FieldType::Integer, value, nullptr); }
+	void Execute(float) { Execute(FieldType::Real, 0, nullptr); }
+	void Execute(const char* text) { Execute(FieldType::String, 0, text); }
 	void Reset(void) { m_message = NETMSG_UNDEFINED; m_state = 0; m_bot = nullptr; };
 	void HandleMessageIfRequired(const int messageType, const int requiredType);
 
 	void SetMessage(const int message) { m_message = message; }
 	void SetBot(Bot* bot) { m_bot = bot; }
+	void ForgetBot(const Bot* bot) { if (m_bot == bot) m_bot = nullptr; }
 
 	int GetId(const int messageType) { return m_registerdMessages[messageType]; }
 	void SetId(const int messageType, const int messsageIdentifier) { m_registerdMessages[messageType] = messsageIdentifier; }
@@ -1408,10 +1450,39 @@ class Waypoint : public Singleton <Waypoint>
 	friend class Bot;
 
 private:
-	Path* m_paths[Const_MaxWaypoints];
+	Path* m_activePaths[Const_MaxWaypoints]{};
+	Path* m_analysisPaths[Const_MaxWaypoints]{};
+	Path** m_paths{m_activePaths};
+	int m_analysisCount{};
+	int m_analysisNode{};
+	int m_analysisDirection{};
+	bool m_analysisLegacy{};
+	Vector m_analysisLastWaypoint;
+	const char* m_analysisResult{"not run"};
+	const char* m_activeGraphSource{"none"};
+
+	struct LoadStatus
+	{
+		String resolvedPath;
+		String openedPath;
+		WaypointHeader header{};
+		bool attempted{};
+		bool headerRead{};
+		bool downloadEnabled{};
+		bool autoAnalyzeEnabled{};
+		bool localOpened{};
+		const char* downloadResult{"not attempted"};
+		const char* result{"pending"};
+		const char* reason{};
+		int loadedNodes{};
+	} m_loadStatus;
+
+	void ClearGraph(void);
+	void SetAnalysisWorkspace(bool active);
+	void CancelAnalysis(void);
+	void RefreshNavigation(void);
 
 	bool m_isOnLadder;
-	bool m_waypointPaths;
 	bool m_endJumpPoint;
 	bool m_learnJumpWaypoint;
 	float m_timeJumpStarted;
@@ -1460,6 +1531,11 @@ public:
 	void Initialize(void);
 
 	void Analyze(void);
+	bool StartAnalysis(bool seed);
+	void FinishAnalysis(void);
+	void PrintStatus(edict_t* recipient) const;
+	void PrintFlagCounts(edict_t* recipient) const;
+	void PrintFlagSearch(edict_t* recipient, const char* flagName, const char* pageText) const;
 	void AnalyzeDeleteUselessWaypoints(void);
 	void InitTypes();
 	void AddPath(int addIndex, int pathIndex, int type = 0);
@@ -1494,9 +1570,8 @@ public:
 	void CalculateWayzone(const int index);
 	Vector GetBottomOrigin(const Path* waypoint);
 
-	bool Download(void);
 	bool Load(void);
-	void Save(void);
+	bool Save(void);
 	void SaveOLD(void);
 
 	bool Reachable(edict_t* entity, const int index);
@@ -1510,7 +1585,7 @@ public:
 	float GetPathDistance(const int srcIndex, const int destIndex);
 
 	Path* GetPath(const int id);
-	char* GetWaypointInfo(int id);
+	const char* GetWaypointInfo(int id);
 	char* GetInfo(void) { return m_infoBuffer; }
 
 	int AddGoalScore(int index, int other[4]);
@@ -1524,7 +1599,6 @@ public:
 	Vector GetBombPosition(void) { return m_foundBombOrigin; }
 	void SetBombPosition(bool shouldReset = false);
 	String CheckSubfolderFile(void);
-	String CheckSubfolderFileOLD(void);
 };
 
 #define g_netMsg NetworkMsg::GetObjectPtr ()
@@ -1541,8 +1615,12 @@ extern bool IsZombieEntity(edict_t* ent);
 
 extern void SetGameMode(int gamemode);
 extern bool IsZombieMode(void);
+extern bool CanUseWaypointFreeNavigation(void);
+extern void BeginLocalNavigationUpdate(bool resetPeak = false);
+extern int GetLocalNavigationTracePeak(void);
 extern bool IsDeathmatchMode(void);
 extern bool IsValidWaypoint(int index);
+extern const char* GetWorldModelName(const edict_t* entity);
 extern unsigned int GetPlayerPriority(edict_t* player);
 extern ChatterMessage GetEqualChatter(int message);
 extern void GetVoiceAndDur(ChatterMessage message, char* *voice, float *dur);
@@ -1553,7 +1631,7 @@ extern int SetEntityWaypoint(edict_t* ent, int mode = -1);
 extern float GetShootingConeDeviation(edict_t* ent, Vector* position);
 
 extern bool IsLinux(void);
-extern bool TryFileOpen(char* fileName);
+extern bool TryFileOpen(const char* fileName);
 extern bool IsDedicatedServer(void);
 extern bool IsVisible(const Vector& origin, edict_t* ent);
 extern Vector GetWalkablePosition(const Vector& origin, edict_t* ent = nullptr, bool returnNullVec = false);
@@ -1570,9 +1648,9 @@ extern bool FindNearestPlayer(void** holder, edict_t* to, float searchDistance =
 extern const char* GetEntityName(edict_t* entity);
 
 extern const char* GetMapName(void);
-extern const char* GetWaypointDir(void);
 extern const char* GetModName(void);
 extern const char* GetField(const char* string, int fieldId, bool endLine = false);
+extern const char* GetFakeCommandArgument(int index);
 
 extern Vector GetEntityOrigin(edict_t* ent);
 extern Vector GetTopOrigin(edict_t* ent);
@@ -1598,7 +1676,8 @@ extern void HudMessage(edict_t* ent, bool toCenter, const Color& rgb, char* form
 extern void AutoLoadGameMode(void);
 
 extern bool SetEntityAction(int index, int team, int action);
-extern void SetEntityActionData(int i, int index = -1, int team = -1, int action = -1);
+extern edict_t* GetTrackedEntity(int slot);
+extern void SetEntityActionData(int i, int index = -1, int team = -1, int action = -1, int serial = 0);
 
 extern void AddLogEntry(int logLevel, const char* format, ...);
 

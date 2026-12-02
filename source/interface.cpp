@@ -23,9 +23,10 @@
 //
 
 #include <core.h>
+#include <climits>
 
 // console vars
-ConVar ebot_password("ebot_password", "ebot", VARTYPE_PASSWORD);
+ConVar ebot_password("ebot_password", "", VARTYPE_PASSWORD);
 ConVar ebot_password_key("ebot_password_key", "ebot_pass");
 
 ConVar ebot_version("ebot_version", PRODUCT_VERSION, VARTYPE_READONLY);
@@ -35,6 +36,21 @@ ConVar ebot_analyze_create_goal_waypoints("ebot_analyze_starter_waypoints", "1")
 
 static float secondTimer;
 static float updateTimer;
+static bool waypointLoadPending;
+static unsigned int waypointLoadGeneration;
+
+static void LoadMapWaypoints(void)
+{
+	const char* generation = CMD_ARGV(1);
+	if (!waypointLoadPending || IsNullString(generation) ||
+		strtoul(generation, nullptr, 10) != waypointLoadGeneration)
+		return;
+
+	waypointLoadPending = false;
+	g_waypoint->Load();
+	if (g_numWaypoints <= 0 && !IsZombieMode())
+		AutoLoadGameMode();
+}
 
 void ebotVersionMSG(edict_t* entity = nullptr)
 {
@@ -57,9 +73,9 @@ void ebotVersionMSG(edict_t* entity = nullptr)
 		PRODUCT_AUTHOR, PRODUCT_URL, __DATE__, __TIME__, META_INTERFACE_VERSION);
 
 	if (IsValidPlayer(entity))
-		ClientPrint(entity, print_console, versionData);
+		ClientPrint(entity, print_console, "%s", versionData);
 	else
-		ServerPrintNoTag(versionData);
+		ServerPrintNoTag("%s", versionData);
 }
 
 int BotCommandHandler_O(edict_t* ent, const String& arg0, const String& arg1, const String& arg2, const String& arg3, const String& arg4, const String /*&arg5*/)
@@ -171,7 +187,7 @@ int BotCommandHandler_O(edict_t* ent, const String& arg0, const String& arg1, co
 
 		if (IsValidBot(cmd))
 		{
-			FakeClientCommand(cmd, arg2);
+			FakeClientCommand(cmd, "%s", arg2.GetBuffer());
 			ClientPrint(cmd, print_withtag, "E-Bot %s executing command %s", GetEntityName(ent), &arg2[0]);
 		}
 		else
@@ -228,6 +244,15 @@ int BotCommandHandler_O(edict_t* ent, const String& arg0, const String& arg1, co
 		ClientPrint(ent, print_console, "ebot votemap            - allows dead e-bots to vote for specific map");
 		ClientPrint(ent, print_console, "ebot cmenu              - displaying e-bots command menu");
 		ClientPrint(ent, print_console, "ebot_add                - adds a e-bot in current game");
+
+		const char* waypointHelp =
+			"ebot wp status          - show waypoint load and analyzer status\n"
+			"ebot wp counts          - count waypoints by flag\n"
+			"ebot wp search <flag> [page] - list matching waypoints";
+		if (FNullEnt(ent) || ent == g_hostEntity)
+			ServerPrintNoTag("%s", waypointHelp);
+		else
+			ClientPrint(ent, print_console, "%s", waypointHelp);
 
 		if (!IsDedicatedServer())
 			ServerPrintNoTag("ebot sgdwp on           - New making waypoint system from ebot");
@@ -314,35 +339,39 @@ int BotCommandHandler_O(edict_t* ent, const String& arg0, const String& arg1, co
 		}
 	}
 
-	// waypoint manimupulation (really obsolete, can be edited through menu) (supported only on listen server)
+	// Waypoint inspection also works on dedicated servers.
 	else if (cstricmp(arg0, "waypoint") == 0 || cstricmp(arg0, "wp") == 0 || cstricmp(arg0, "wpt") == 0)
 	{
+		if (cstricmp(arg1, "status") == 0)
+		{
+			g_waypoint->PrintStatus(ent);
+			return 1;
+		}
+		if (cstricmp(arg1, "counts") == 0)
+		{
+			g_waypoint->PrintFlagCounts(ent);
+			return 1;
+		}
+		if (cstricmp(arg1, "search") == 0)
+		{
+			g_waypoint->PrintFlagSearch(ent, arg2.GetBuffer(), arg3.GetBuffer());
+			return 1;
+		}
+
 		if (IsDedicatedServer() || FNullEnt(g_hostEntity))
 			return 2;
 
 		// enables or disable waypoint displaying
 		if (cstricmp(arg1, "analyze") == 0)
 		{
-			g_analyzewaypoints = true;
-			ServerPrint("Waypoint Analyzing On (Please Manually Edit Waypoints For Best Results)");
-			ServerCommand("ebot wp on");
-			if (ebot_analyze_create_goal_waypoints.GetInt() == 1)
-				g_waypoint->CreateBasic();
-
-			// no expand
-			for (int i = 0; i < (Const_MaxWaypoints - 1); i++)
-				g_expanded[i] = false;
+			if (g_waypoint->StartAnalysis(ebot_analyze_create_goal_waypoints.GetBool()))
+				ServerPrint("Waypoint analysis started");
+			else
+				ServerPrint("Waypoint analysis could not start or is already running");
 		}
 
 		else if (cstricmp(arg1, "analyzeoff") == 0)
-		{
-			g_waypoint->AnalyzeDeleteUselessWaypoints();
-			g_analyzewaypoints = false;
-			ServerPrint("Waypoint Analyzing Off");
-			g_waypoint->Save();
-			ServerCommand("ebot wp off");
-			g_analyzeputrequirescrouch = false;
-		}
+			g_waypoint->FinishAnalysis();
 
 		else if (cstricmp(arg1, "analyzefix") == 0)
 		{
@@ -487,15 +516,11 @@ int BotCommandHandler_O(edict_t* ent, const String& arg0, const String& arg1, co
 			}
 			else if (FStrEq(arg2, "nocheck"))
 			{
-				g_waypoint->Save();
-				ServerPrint("Waypoints Saved");
-				CenterPrint("Waypoints are saved!");
+				if (g_waypoint->Save())
+					ServerPrint("Waypoints Saved");
 			}
-			else if (g_waypoint->NodesValid())
-			{
-				g_waypoint->Save();
+			else if (g_waypoint->NodesValid() && g_waypoint->Save())
 				ServerPrint("Waypoints Saved");
-			}
 		}
 
 		// load all waypoints again (overrides all changes, that wasn't saved)
@@ -529,7 +554,7 @@ int BotCommandHandler_O(edict_t* ent, const String& arg0, const String& arg1, co
 		{
 			const int teleportPoint = catoi(arg2);
 
-			if (teleportPoint < g_numWaypoints)
+			if (IsValidWaypoint(teleportPoint))
 			{
 				(*g_engfuncs.pfnSetOrigin) (g_hostEntity, g_waypoint->GetPath(teleportPoint)->origin);
 				g_waypointOn = true;
@@ -657,11 +682,11 @@ void CheckEntityAction(void)
 		if (g_entityId[i] == -1)
 			continue;
 
-		entity = INDEXENT(g_entityId[i]);
+		entity = GetTrackedEntity(i);
 		if (FNullEnt(entity) || entity->v.effects & EF_NODRAW)
 			continue;
 
-		char action[33], team[33];
+		char action[33] = "Unknown", team[33];
 		if (g_entityAction[i] == 1)
 			sprintf(action, "Enemy");
 		else if (g_entityAction[i] == 2)
@@ -681,12 +706,12 @@ void LoadEntityData(void)
 {
 	edict_t* entity;
 
-	for (int i = engine->GetMaxClients() + 1; i < entityNum; i++)
+	for (int i = 0; i < entityNum; i++)
 	{
 		if (g_entityId[i] == -1)
 			continue;
 
-		entity = INDEXENT(g_entityId[i]);
+		entity = GetTrackedEntity(i);
 		if (FNullEnt(entity) || !IsAlive(entity))
 		{
 			SetEntityActionData(i);
@@ -697,25 +722,28 @@ void LoadEntityData(void)
 			SetEntityWaypoint(entity);
 	}
 
-	for (int i = 0; i < engine->GetMaxClients(); i++)
+	for (int i = 0; i < ARRAYSIZE_HLSDK(g_clients); i++)
 	{
-		entity = INDEXENT(i);
+		entity = i < engine->GetMaxClients() ? INDEXENT(i + 1) : nullptr;
 
-		if (FNullEnt(entity) || (!(entity->v.flags & FL_CLIENT) && !(entity->v.flags & FL_FAKECLIENT)))
+		if (FNullEnt(entity) || entity->free || !(entity->v.flags & (FL_CLIENT | FL_FAKECLIENT)))
 		{
-			g_clients[i].flags &= ~(CFLAG_USED | CFLAG_ALIVE);
-			g_clients[i].ent = nullptr;
-			g_clients[i].origin = nullvec;
+			g_clients[i] = Clients{};
 			g_clients[i].wpIndex = -1;
 			g_clients[i].wpIndex2 = -1;
-			g_clients[i].getWpOrigin = nullvec;
-			g_clients[i].getWPTime = 0.0f;
 			g_clients[i].index = -1;
 			g_clients[i].team = TEAM_COUNT;
 			continue;
 		}
 
+		if (g_clients[i].ent != entity || g_clients[i].serial != entity->serialnumber)
+		{
+			g_clients[i] = Clients{};
+			g_clients[i].wpIndex = g_clients[i].wpIndex2 = -1;
+			g_radioSelect[i] = 0;
+		}
 		g_clients[i].ent = entity;
+		g_clients[i].serial = entity->serialnumber;
 		g_clients[i].index = i;
 		g_clients[i].flags |= CFLAG_USED;
 
@@ -755,21 +783,20 @@ void AddBot(void)
 
 void AddBot_TR(void)
 {
-	g_botManager->AddBotAPI("", -1, 1);
+	g_botManager->AddBot("", -1, -1, 1, -1);
 }
 
 void AddBot_CT(void)
 {
-	g_botManager->AddBotAPI("", -1, 2);
+	g_botManager->AddBot("", -1, -1, 2, -1);
 }
 
 void InitConfig(void)
 {
 	File fp;
-	char command[80], line[256];
+	char line[256];
 
 	KwChat replyKey;
-	int chatType = -1;
 
 	#define SKIP_COMMENTS() if ((line[0] == '/') || (line[0] == '\r') || (line[0] == '\n') || (line[0] == 0) || (line[0] == ' ') || (line[0] == '\t')) continue;
 
@@ -789,10 +816,8 @@ void InitConfig(void)
 			cstrtrim(line);
 			NameItem item;
 
-			char Name[33];
-			sprintf(Name, "%s", line);
-
-			item.name = Name;
+			line[32] = 0;
+			item.name = line;
 			item.isUsed = false;
 
 			g_botNames.Push(item);
@@ -804,15 +829,23 @@ void InitConfig(void)
 	// CHAT SYSTEM CONFIG INITIALIZATION
 	if (g_chatFactory.IsEmpty())
 	{
-		if (OpenConfig("chat.cfg", "Chat file not found.", &fp))
+		if (g_chatFactory.SetSize(CHAT_NUM) && OpenConfig("chat.cfg", "Chat file not found.", &fp))
 		{
 			int chatType = -1;
-			g_chatFactory.SetSize(CHAT_NUM);
+			const auto finishReplyGroup = [&replyKey]()
+			{
+				if (!replyKey.keywords.IsEmpty() && !replyKey.replies.IsEmpty())
+					g_replyFactory.Push(replyKey);
+				replyKey.keywords.Destroy();
+				replyKey.replies.Destroy();
+			};
 
 			while (fp.GetBuffer(line, 255))
 			{
 				SKIP_COMMENTS();
-				cstrcpy(command, GetField(line, 0, 1));
+				const char* command = GetField(line, 0, 1);
+				if (command[0] == '[' && chatType == 3)
+					finishReplyGroup();
 
 				if (cstrcmp(command, "[KILLED]") == 0)
 				{
@@ -877,13 +910,7 @@ void InitConfig(void)
 				case 3:
 					if (cstrstr(line, "@KEY") != nullptr)
 					{
-						if (!replyKey.keywords.IsEmpty() && !replyKey.replies.IsEmpty())
-						{
-							g_replyFactory.Push(replyKey);
-							replyKey.replies.Destroy();
-						}
-
-						replyKey.keywords.Destroy();
+						finishReplyGroup();
 						replyKey.keywords = String(&line[4]).Split(',');
 
 						ITERATE_ARRAY(replyKey.keywords, i)
@@ -912,6 +939,7 @@ void InitConfig(void)
 				}
 			}
 
+			finishReplyGroup();
 			fp.Close();
 		}
 		else
@@ -933,108 +961,96 @@ void InitConfig(void)
 			if (pair.GetElementNumber() != 2)
 				continue;
 
-			pair[0].Trim().Trim();
-			pair[1].Trim().Trim();
+			pair[0].Trim();
 
-			Array <String> splitted = pair[1].Split(',');
-
-			if (pair[0] == "MapStandard")
-			{
-				if (splitted.GetElementNumber() != Const_NumWeapons)
-					AddLogEntry(LOG_FATAL, "%s entry in general config is not valid.", pair[0][0]);
-
-				for (int i = 0; i < Const_NumWeapons; i++)
-					g_weaponSelect[i].teamStandard = splitted[i];
-			}
-			else if (pair[0] == "MapAS")
-			{
-				if (splitted.GetElementNumber() != Const_NumWeapons)
-					AddLogEntry(LOG_FATAL, "%s entry in general config is not valid.", pair[0][0]);
-
-				for (int i = 0; i < Const_NumWeapons; i++)
-					g_weaponSelect[i].teamAS = splitted[i];
-			}
-			else if (pair[0] == "PersonalityNormal")
-			{
-				if (splitted.GetElementNumber() != Const_NumWeapons)
-					AddLogEntry(LOG_FATAL, "%s entry in general config is not valid.", pair[0][0]);
-
-				for (int i = 0; i < Const_NumWeapons; i++)
-					g_normalWeaponPrefs[i] = splitted[i];
-			}
+			const bool standard = pair[0] == "MapStandard";
+			const bool assassination = pair[0] == "MapAS";
+			int* preferences = nullptr;
+			if (pair[0] == "PersonalityNormal")
+				preferences = g_normalWeaponPrefs;
 			else if (pair[0] == "PersonalityRusher")
-			{
-				if (splitted.GetElementNumber() != Const_NumWeapons)
-					AddLogEntry(LOG_FATAL, "%s entry in general config is not valid.", pair[0][0]);
-
-				for (int i = 0; i < Const_NumWeapons; i++)
-					g_rusherWeaponPrefs[i] = splitted[i];
-			}
+				preferences = g_rusherWeaponPrefs;
 			else if (pair[0] == "PersonalityCareful")
+				preferences = g_carefulWeaponPrefs;
+
+			const bool skill = pair[0].Contains("Skill");
+			if (!standard && !assassination && preferences == nullptr && !skill)
+				continue;
+
+			const int expected = skill ? 8 : Const_NumWeapons;
+			double parsed[Const_NumWeapons];
+			const char* input = pair[1].GetBuffer();
+			bool valid = true;
+			for (int i = 0; valid && i < expected; ++i)
 			{
-				if (splitted.GetElementNumber() != Const_NumWeapons)
-					AddLogEntry(LOG_FATAL, "%s entry in general config is not valid.", pair[0][0]);
-
-				for (int i = 0; i < Const_NumWeapons; i++)
-					g_carefulWeaponPrefs[i] = splitted[i];
-			}
-			else if (pair[0].Contains("Skill"))
-			{
-				if (splitted.GetElementNumber() != 8)
-					AddLogEntry(LOG_FATAL, "%s entry in general config is not valid.", pair[0][0]);
-
-				int parserState = 0;
-
-				if (pair[0].Contains("Easy"))
-					parserState = 0;
-				else if (pair[0].Contains("Fair"))
-					parserState = 1;
-				else if (pair[0].Contains("Normal"))
-					parserState = 2;
-				else if (pair[0].Contains("Hard"))
-					parserState = 3;
-				else if (pair[0].Contains("Expert"))
-					parserState = 4;
-				else if (pair[0].Contains("Elite"))
-					parserState = 5;
-
-				for (int i = 0; i < 8; i++)
+				char* end = nullptr;
+				if (skill)
 				{
-					switch (i)
-					{
-					case 0:
-						g_skillTab[parserState].minSurpriseTime = splitted[i];
-						break;
-
-					case 1:
-						g_skillTab[parserState].maxSurpriseTime = splitted[i];
-						break;
-
-					case 2:
-						g_skillTab[parserState].minTurnSpeed = splitted[i];
-						break;
-
-					case 3:
-						g_skillTab[parserState].maxTurnSpeed = splitted[i];
-						break;
-
-					case 4:
-						g_skillTab[parserState].headshotFrequency = splitted[i];
-						break;
-
-					case 5:
-						g_skillTab[parserState].heardShootThruProb = splitted[i];
-						break;
-
-					case 6:
-						g_skillTab[parserState].seenShootThruProb = splitted[i];
-						break;
-
-					case 7:
-						g_skillTab[parserState].recoilAmount = splitted[i];
-						break;
-					}
+					parsed[i] = strtod(input, &end);
+					const double min = i < 4 ? -static_cast<double>(FLT_MAX) : INT_MIN;
+					const double max = i < 4 ? static_cast<double>(FLT_MAX) : INT_MAX;
+					valid = parsed[i] >= min && parsed[i] <= max;
 				}
+				else
+				{
+					const long value = strtol(input, &end, 10);
+					valid = preferences != nullptr ? value >= 0 && value < Const_NumWeapons :
+						value >= -1 && value <= 2;
+					parsed[i] = value;
+				}
+				if (end == input)
+				{
+					valid = false;
+					break;
+				}
+				while (cspace(*end))
+					++end;
+				const char delimiter = i + 1 < expected ? ',' : 0;
+				valid = valid && *end == delimiter;
+				input = *end == ',' ? end + 1 : end;
+			}
+
+			if (!valid)
+			{
+				AddLogEntry(LOG_ERROR, "%.80s entry in general config is not valid.", pair[0].GetBuffer());
+				continue;
+			}
+
+			if (skill)
+			{
+				int tier = 0;
+				if (pair[0].Contains("Fair"))
+					tier = 1;
+				else if (pair[0].Contains("Normal"))
+					tier = 2;
+				else if (pair[0].Contains("Hard"))
+					tier = 3;
+				else if (pair[0].Contains("Expert"))
+					tier = 4;
+				else if (pair[0].Contains("Elite"))
+					tier = 5;
+
+				SkillDef& entry = g_skillTab[tier];
+				entry.minSurpriseTime = static_cast<float>(parsed[0]);
+				entry.maxSurpriseTime = static_cast<float>(parsed[1]);
+				entry.minTurnSpeed = static_cast<float>(parsed[2]);
+				entry.maxTurnSpeed = static_cast<float>(parsed[3]);
+				entry.headshotFrequency = static_cast<int>(parsed[4]);
+				entry.heardShootThruProb = static_cast<int>(parsed[5]);
+				entry.seenShootThruProb = static_cast<int>(parsed[6]);
+				entry.recoilAmount = static_cast<int>(parsed[7]);
+				continue;
+			}
+
+			for (int i = 0; i < Const_NumWeapons; ++i)
+			{
+				const int value = static_cast<int>(parsed[i]);
+				if (standard)
+					g_weaponSelect[i].teamStandard = value;
+				else if (assassination)
+					g_weaponSelect[i].teamAS = value;
+				else
+					preferences[i] = value;
 			}
 		}
 
@@ -1095,6 +1111,7 @@ void GameDLLInit(void)
 
 	// server command(s)
 	RegisterCommand("ebot", CommandHandler);
+	RegisterCommand("ebot_loadmapwaypoints", LoadMapWaypoints);
 
 	// execute main config
 	ServerCommand("exec addons/ebot/ebot.cfg");
@@ -1284,7 +1301,7 @@ int ClientConnect(edict_t* ent, const char* name, const char* addr, char rejectR
    // callbacks->OnClientConnect (ent, name, addr);
 
 	// check if this client is the listen server client
-	if (cstrcmp(addr, "loopback") == 0)
+	if (!IsNullString(addr) && cstrcmp(addr, "loopback") == 0)
 		g_hostEntity = ent; // save the edict of the listen server client...
 
 	LoadEntityData();
@@ -1308,13 +1325,20 @@ void ClientDisconnect(edict_t* ent)
 	// to reset his entity pointer for safety. There are still a few server frames to go once a
 	// listen server client disconnects, and we don't want to send him any sort of message then.
 
-	const int i = ENTINDEX(ent) - 1;
+	const int i = ent != nullptr ? ENTINDEX(ent) - 1 : -1;
+	if (i >= 0 && i < ARRAYSIZE_HLSDK(g_clients))
+	{
+		g_clients[i] = Clients{};
+		g_clients[i].index = g_clients[i].wpIndex = g_clients[i].wpIndex2 = -1;
+		g_clients[i].team = TEAM_COUNT;
+		g_radioSelect[i] = 0;
+	}
+	if (ent == g_hostEntity)
+		g_hostEntity = nullptr;
 
 	// check if its a bot
-	if (g_botManager->GetBot(i) != nullptr && g_botManager->GetBot(i)->pev == &ent->v)
+	if (g_botManager->GetIndex(ent) == i && i >= 0)
 		g_botManager->Free(i);
-
-	LoadEntityData();
 
 	if (g_isMetamod)
 		RETURN_META(MRES_IGNORED);
@@ -1322,35 +1346,24 @@ void ClientDisconnect(edict_t* ent)
 	(*g_functionTable.pfnClientDisconnect) (ent);
 }
 
-void ClientUserInfoChanged(edict_t* ent, char* infobuffer)
+static bool HasEBotAdminAccess(edict_t* ent)
 {
-	// this function is called when a player changes model, or changes team. Occasionally it
-	// enforces rules on these changes (for example, some MODs don't want to allow players to
-	// change their player model). But most commonly, this function is in charge of handling
-	// team changes, recounting the teams population, etc...
+	if (!IsValidPlayer(ent) || (ent->v.flags & FL_FAKECLIENT))
+		return false;
+	if (ent == g_hostEntity)
+		return true;
 
-	const char* passwordField = ebot_password_key.GetString();
+	const char* key = ebot_password_key.GetString();
 	const char* password = ebot_password.GetString();
+	if (IsNullString(key) || IsNullString(password) || cstrcmp(password, "ebot") == 0)
+		return false;
 
-	if (IsNullString(passwordField) || IsNullString(password) || IsValidBot(ent))
-	{
-		if (g_isMetamod)
-			RETURN_META(MRES_IGNORED);
+	char* info = GET_INFOKEYBUFFER(ent);
+	if (info == nullptr)
+		return false;
 
-		(*g_functionTable.pfnClientUserInfoChanged) (ent, infobuffer);
-	}
-
-	int clientIndex = ENTINDEX(ent) - 1;
-
-	if (cstrcmp(password, INFOKEY_VALUE(infobuffer, const_cast <char*> (passwordField))) == 0)
-		g_clients[clientIndex].flags |= CFLAG_OWNER;
-	else
-		g_clients[clientIndex].flags &= ~CFLAG_OWNER;
-
-	if (g_isMetamod)
-		RETURN_META(MRES_IGNORED);
-
-	(*g_functionTable.pfnClientUserInfoChanged) (ent, infobuffer);
+	const char* supplied = INFOKEY_VALUE(info, const_cast<char*>(key));
+	return !IsNullString(supplied) && cstrcmp(password, supplied) == 0;
 }
 
 void ClientCommand(edict_t* ent)
@@ -1368,15 +1381,26 @@ void ClientCommand(edict_t* ent)
 	// so as this is just a bot DLL, not a MOD. The purpose is not to add functionality to
 	// clients. Hence it can lack of commenting a bit, since this code is very subject to change.
 
+	const int clientIndex = ent != nullptr ? ENTINDEX(ent) - 1 : -1;
+	if (clientIndex < 0 || clientIndex >= ARRAYSIZE_HLSDK(g_clients))
+	{
+		if (g_isMetamod)
+			RETURN_META(MRES_IGNORED);
+		(*g_functionTable.pfnClientCommand)(ent);
+		return;
+	}
+
 	const char* command = CMD_ARGV(0);
 	const char* arg1 = CMD_ARGV(1);
 
 	static int fillServerTeam = 5;
 	static bool fillCommand = false;
 
-	if (!g_isFakeCommand && (ent == g_hostEntity || (g_clients[ENTINDEX(ent) - 1].flags & CFLAG_OWNER)))
+	const bool ebotCommand = cstricmp(command, "ebot") == 0;
+	const bool menuCommand = cstricmp(command, "menuselect") == 0;
+	if (!g_isFakeCommand && (ebotCommand || menuCommand) && HasEBotAdminAccess(ent))
 	{
-		if (cstricmp(command, "ebot") == 0)
+		if (ebotCommand)
 		{
 			int state = BotCommandHandler(ent, IsNullString(CMD_ARGV(1)) ? "help" : CMD_ARGV(1), CMD_ARGV(2), CMD_ARGV(3), CMD_ARGV(4), CMD_ARGV(5), CMD_ARGV(6));
 
@@ -1399,9 +1423,9 @@ void ClientCommand(edict_t* ent)
 
 			return;
 		}
-		else if (cstricmp(command, "menuselect") == 0 && !IsNullString(arg1) && g_clients[ENTINDEX(ent) - 1].menu != nullptr)
+		else if (!IsNullString(arg1) && g_clients[clientIndex].menu != nullptr)
 		{
-			Clients* client = &g_clients[ENTINDEX(ent) - 1];
+			Clients* client = &g_clients[clientIndex];
 			int selection = catoi(arg1);
 
 			if (client->menu == &g_menus[12])
@@ -1858,7 +1882,10 @@ void ClientCommand(edict_t* ent)
 					break;
 
 				case 2:
-					DisplayMenuToClient(ent, &g_menus[9]);
+					if (IsDedicatedServer() || FNullEnt(g_hostEntity))
+						ClientPrint(ent, print_console, "Use ebot wp status, counts, or search on a dedicated server");
+					else
+						DisplayMenuToClient(ent, &g_menus[9]);
 					break;
 
 				case 3:
@@ -2403,7 +2430,8 @@ void ClientCommand(edict_t* ent)
 				case 6:
 				case 7:
 				case 8:
-					g_botManager->GetBot(selection - 1)->Kick();
+					if (Bot* bot = g_botManager->GetBot(selection - 1))
+						bot->Kick();
 					break;
 
 				case 9:
@@ -2433,7 +2461,8 @@ void ClientCommand(edict_t* ent)
 				case 6:
 				case 7:
 				case 8:
-					g_botManager->GetBot(selection + 8 - 1)->Kick();
+					if (Bot* bot = g_botManager->GetBot(selection + 8 - 1))
+						bot->Kick();
 					break;
 
 				case 9:
@@ -2463,7 +2492,8 @@ void ClientCommand(edict_t* ent)
 				case 6:
 				case 7:
 				case 8:
-					g_botManager->GetBot(selection + 16 - 1)->Kick();
+					if (Bot* bot = g_botManager->GetBot(selection + 16 - 1))
+						bot->Kick();
 					break;
 
 				case 9:
@@ -2493,7 +2523,8 @@ void ClientCommand(edict_t* ent)
 				case 6:
 				case 7:
 				case 8:
-					g_botManager->GetBot(selection + 24 - 1)->Kick();
+					if (Bot* bot = g_botManager->GetBot(selection + 24 - 1))
+						bot->Kick();
 					break;
 
 				case 10:
@@ -2537,12 +2568,10 @@ void ClientCommand(edict_t* ent)
 			if (IsNullString(CMD_ARGS()))
 				continue;
 
-			cstrcpy(bot->m_sayTextBuffer.sayText, CMD_ARGS());
+			snprintf(bot->m_sayTextBuffer.sayText, sizeof(bot->m_sayTextBuffer.sayText), "%s", CMD_ARGS());
 			bot->m_sayTextBuffer.timeNextChat = engine->GetTime() + bot->m_sayTextBuffer.chatDelay;
 		}
 	}
-
-	const int clientIndex = ENTINDEX(ent) - 1;
 
 	// check if this player alive, and issue something
 	if ((g_clients[clientIndex].flags & CFLAG_ALIVE) && g_radioSelect[clientIndex] != 0 && cstrncmp(command, "menuselect", 10) == 0)
@@ -2597,8 +2626,10 @@ void ServerActivate(edict_t* pentEdictList, int edictCount, int clientMax)
 	InitConfig();
 
 	// do level initialization stuff here...
+	g_botManager->InvalidateWaypointRoutes();
 	g_waypoint->Initialize();
-	g_waypoint->Load();
+	g_analyzewaypoints = false;
+	waypointLoadPending = true;
 
 	// execute main config
 	ServerCommand("exec addons/ebot/ebot.cfg");
@@ -2609,6 +2640,8 @@ void ServerActivate(edict_t* pentEdictList, int edictCount, int clientMax)
 		ServerPrint("Executing Map-Specific config file");
 	}
 
+	// Queue the load behind both configs. The engine can run physics before their commands.
+	ServerCommand("ebot_loadmapwaypoints %u", ++waypointLoadGeneration);
 	g_botManager->InitQuota();
 
 	if (g_isMetamod)
@@ -2619,6 +2652,16 @@ void ServerActivate(edict_t* pentEdictList, int edictCount, int clientMax)
 
 void ServerDeactivate(void)
 {
+	waypointLoadPending = false;
+	g_netMsg->Reset();
+	for (int i = 0; i < ARRAYSIZE_HLSDK(g_clients); ++i)
+	{
+		g_clients[i] = Clients{};
+		g_clients[i].index = g_clients[i].wpIndex = g_clients[i].wpIndex2 = -1;
+		g_clients[i].team = TEAM_COUNT;
+		g_radioSelect[i] = 0;
+	}
+	engine->MaintainClients();
 	// this function is called when the server is shutting down. A particular note about map
 	// changes: changing the map means shutting down the server and starting a new one. Of course
 	// this process is transparent to the user, but either in single player when the hero reaches
@@ -2734,69 +2777,19 @@ void UpdateClientData(const struct edict_s* ent, int sendweapons, struct clientd
 
 void JustAStuff(void)
 {
-	// code below is executed only on dedicated server
-	if (IsDedicatedServer())
+	if (IsDedicatedServer() || FNullEnt(g_hostEntity))
+		return;
+
+	if (g_waypointOn)
 	{
-		for (const auto& client : g_clients)
-		{
-			if (client.index < 0)
-				continue;
-
-			if (FNullEnt(client.ent))
-				continue;
-
-			edict_t* player = client.ent;
-			const int index = client.index;
-
-			if (!FNullEnt(player) && (player->v.flags & FL_CLIENT))
-			{
-				const char* password = ebot_password.GetString();
-				const char* key = ebot_password_key.GetString();
-
-				if (client.flags & CFLAG_OWNER)
-				{
-					if (IsNullString(key) && IsNullString(password))
-						g_clients[index].flags &= ~CFLAG_OWNER;
-					else if (cstrcmp(password, INFOKEY_VALUE(GET_INFOKEYBUFFER(client.ent), (char*)key)) == 0)
-					{
-						g_clients[index].flags &= ~CFLAG_OWNER;
-						ServerPrint("Player %s had lost remote access to ebot.", GetEntityName(player));
-					}
-				}
-				else if (IsNullString(key) && IsNullString(password))
-				{
-					if (cstrcmp(password, INFOKEY_VALUE(GET_INFOKEYBUFFER(client.ent), (char*)key)) == 0)
-					{
-						g_clients[index].flags |= CFLAG_OWNER;
-						ServerPrint("Player %s had gained full remote access to ebot.", GetEntityName(player));
-					}
-				}
-			}
-		}
+		g_waypoint->Think();
+		if (ebot_showwp.GetBool())
+			ebot_showwp.SetInt(0);
 	}
-	else if (!FNullEnt(g_hostEntity))
-	{
-		if (g_waypointOn)
-		{
-			for (const auto& bot : g_botManager->m_bots)
-			{
-				if (bot != nullptr)
-				{
-					g_botManager->RemoveAll();
-					break;
-				}
-			}
+	else if (ebot_showwp.GetBool())
+		g_waypoint->ShowWaypointMsg();
 
-			g_waypoint->Think();
-
-			if (ebot_showwp.GetBool() == true)
-				ebot_showwp.SetInt(0);
-		}
-		else if (ebot_showwp.GetBool() == true)
-			g_waypoint->ShowWaypointMsg();
-
-		CheckWelcomeMessage();
-	}
+	CheckWelcomeMessage();
 }
 
 void FrameThread(void)
@@ -2820,16 +2813,15 @@ void StartFrame(void)
 	// for example if a new player joins the server, we should disconnect a bot, and if the
 	// player population decreases, we should fill the server with other bots.
 
-	if (secondTimer < engine->GetTime())
+	if (!waypointLoadPending && secondTimer < engine->GetTime())
 		FrameThread();
-	else
+	else if (!waypointLoadPending)
 	{
-		if (g_analyzewaypoints)
-			g_waypoint->Analyze();
-
 		// keep bot number up to date
 		g_botManager->MaintainBotQuota();
 	}
+	if (!waypointLoadPending && g_analyzewaypoints)
+		g_waypoint->Analyze();
 
 	if (g_isMetamod)
 		RETURN_META(MRES_IGNORED);
@@ -2846,7 +2838,7 @@ void StartFrame_Post(void)
 	// for the bots by the MOD side, remember).  Post version called only by metamod.
 
 	// **** AI EXECUTION STARTS ****
-	if (updateTimer < engine->GetTime())
+	if (!waypointLoadPending && updateTimer < engine->GetTime())
 	{
 		g_botManager->Think();
 		updateTimer = AddTime(0.03333333333f);
@@ -2985,11 +2977,11 @@ void pfnClientCommand(edict_t* ent, char* format, ...)
 	char buffer[1024];
 
 	va_start(ap, format);
-	vsnprintf(buffer, sizeof(buffer), format, ap);
+	const int written = vsnprintf(buffer, sizeof(buffer), format, ap);
 	va_end(ap);
 
 	// is the target entity an official bot, or a third party bot ?
-	if (IsValidBot(ent) || (ent->v.flags & FL_DORMANT))
+	if (FNullEnt(ent) || ent->free || IsValidBot(ent) || (ent->v.flags & (FL_FAKECLIENT | FL_DORMANT)))
 	{
 		if (g_isMetamod)
 			RETURN_META(MRES_SUPERCEDE); // prevent bots to be forced to issue client commands
@@ -3000,7 +2992,8 @@ void pfnClientCommand(edict_t* ent, char* format, ...)
 	if (g_isMetamod)
 		RETURN_META(MRES_IGNORED);
 
-	CLIENT_COMMAND(ent, buffer);
+	if (written >= 0 && static_cast<size_t>(written) < sizeof(buffer))
+		CLIENT_COMMAND(ent, "%s", buffer);
 }
 
 // this function called each time a message is about to sent
@@ -3032,7 +3025,7 @@ void pfnMessageBegin(int msgDest, int msgType, const float* origin, edict_t* ed)
 	}
 	NetworkMsg::GetObjectPtr()->Reset();
 
-	if (msgDest == MSG_SPEC && msgType == NetworkMsg::GetObjectPtr()->GetId(NETMSG_HLTV) && g_gameVersion != CSVER_VERYOLD)
+	if (msgDest == MSG_SPEC && msgType > 0 && msgType == NetworkMsg::GetObjectPtr()->GetId(NETMSG_HLTV) && g_gameVersion != CSVER_VERYOLD)
 		NetworkMsg::GetObjectPtr()->SetMessage(NETMSG_HLTV);
 
 	NetworkMsg::GetObjectPtr()->HandleMessageIfRequired(msgType, NETMSG_WLIST);
@@ -3044,7 +3037,6 @@ void pfnMessageBegin(int msgDest, int msgType, const float* origin, edict_t* ed)
 		// is this message for a bot?
 		if (index != -1 && !(ed->v.flags & FL_DORMANT) && g_botManager->GetBot(index)->GetEntity() == ed)
 		{
-			NetworkMsg::GetObjectPtr()->Reset();
 			NetworkMsg::GetObjectPtr()->SetBot(g_botManager->GetBot(index));
 
 			// message handling is done in usermsg.cpp
@@ -3063,8 +3055,6 @@ void pfnMessageBegin(int msgDest, int msgType, const float* origin, edict_t* ed)
 	}
 	else if (msgDest == MSG_ALL)
 	{
-		NetworkMsg::GetObjectPtr()->Reset();
-
 		//NetworkMsg::GetObjectPtr()->HandleMessageIfRequired (msgType, NETMSG_SCOREINFO);
 		NetworkMsg::GetObjectPtr()->HandleMessageIfRequired(msgType, NETMSG_DEATH);
 		NetworkMsg::GetObjectPtr()->HandleMessageIfRequired(msgType, NETMSG_TEXTMSG);
@@ -3102,7 +3092,7 @@ void pfnMessageEnd(void)
 void pfnWriteByte(int value)
 {
 	// if this message is for a bot, call the client message function...
-	NetworkMsg::GetObjectPtr()->Execute((void*)&value);
+	NetworkMsg::GetObjectPtr()->Execute(value);
 
 	if (g_isMetamod)
 		RETURN_META(MRES_IGNORED);
@@ -3113,7 +3103,7 @@ void pfnWriteByte(int value)
 void pfnWriteChar(int value)
 {
 	// if this message is for a bot, call the client message function...
-	NetworkMsg::GetObjectPtr()->Execute((void*)&value);
+	NetworkMsg::GetObjectPtr()->Execute(value);
 
 	if (g_isMetamod)
 		RETURN_META(MRES_IGNORED);
@@ -3124,7 +3114,7 @@ void pfnWriteChar(int value)
 void pfnWriteShort(int value)
 {
 	// if this message is for a bot, call the client message function...
-	NetworkMsg::GetObjectPtr()->Execute((void*)&value);
+	NetworkMsg::GetObjectPtr()->Execute(value);
 
 	if (g_isMetamod)
 		RETURN_META(MRES_IGNORED);
@@ -3135,7 +3125,7 @@ void pfnWriteShort(int value)
 void pfnWriteLong(int value)
 {
 	// if this message is for a bot, call the client message function...
-	NetworkMsg::GetObjectPtr()->Execute((void*)&value);
+	NetworkMsg::GetObjectPtr()->Execute(value);
 
 	if (g_isMetamod)
 		RETURN_META(MRES_IGNORED);
@@ -3146,7 +3136,7 @@ void pfnWriteLong(int value)
 void pfnWriteAngle(float value)
 {
 	// if this message is for a bot, call the client message function...
-	NetworkMsg::GetObjectPtr()->Execute((void*)&value);
+	NetworkMsg::GetObjectPtr()->Execute(value);
 
 	if (g_isMetamod)
 		RETURN_META(MRES_IGNORED);
@@ -3157,7 +3147,7 @@ void pfnWriteAngle(float value)
 void pfnWriteCoord(float value)
 {
 	// if this message is for a bot, call the client message function...
-	NetworkMsg::GetObjectPtr()->Execute((void*)&value);
+	NetworkMsg::GetObjectPtr()->Execute(value);
 
 	if (g_isMetamod)
 		RETURN_META(MRES_IGNORED);
@@ -3170,7 +3160,7 @@ void pfnWriteString(const char* sz)
 	//Bot *bot = g_botManager->FindOneValidAliveBot ();
 
 	// if this message is for a bot, call the client message function...
-	NetworkMsg::GetObjectPtr()->Execute((void*)sz);
+	NetworkMsg::GetObjectPtr()->Execute(sz);
 
 	if (g_isMetamod)
 		RETURN_META(MRES_IGNORED);
@@ -3181,7 +3171,7 @@ void pfnWriteString(const char* sz)
 void pfnWriteEntity(int value)
 {
 	// if this message is for a bot, call the client message function...
-	NetworkMsg::GetObjectPtr()->Execute((void*)&value);
+	NetworkMsg::GetObjectPtr()->Execute(value);
 
 	if (g_isMetamod)
 		RETURN_META(MRES_IGNORED);
@@ -3266,9 +3256,9 @@ const char* pfnCmd_Argv(int argc)
 	if (g_isFakeCommand)
 	{
 		if (g_isMetamod)
-			RETURN_META_VALUE(MRES_SUPERCEDE, GetField(g_fakeArgv, argc));
+			RETURN_META_VALUE(MRES_SUPERCEDE, GetFakeCommandArgument(argc));
 
-		return GetField(g_fakeArgv, argc); // if so, then return the wanted argument we know
+		return GetFakeCommandArgument(argc);
 	}
 
 	if (g_isMetamod)
@@ -3366,8 +3356,6 @@ int pfnRegUserMsg(const char* name, int size)
 		NetworkMsg::GetObjectPtr()->SetId(NETMSG_SAYTEXT, message);
 	else if (cstrcmp(name, "BotVoice") == 0)
 		NetworkMsg::GetObjectPtr()->SetId(NETMSG_BOTVOICE, message);
-	else if (cstrcmp(name, "ResetHUD") == 0)
-		NetworkMsg::GetObjectPtr()->SetId(NETMSG_BOTVOICE, message);
 
 	return message;
 }
@@ -3378,8 +3366,10 @@ void pfnAlertMessage(ALERT_TYPE alertType, char* format, ...)
 	char buffer[1024];
 
 	va_start(ap, format);
-	vsprintf(buffer, format, ap);
+	const int written = vsnprintf(buffer, sizeof(buffer), format, ap);
 	va_end(ap);
+	if (written < 0)
+		buffer[0] = '\0';
 
 	if (cstrstr(buffer, "_Defuse_") != nullptr)
 	{
@@ -3397,7 +3387,7 @@ void pfnAlertMessage(ALERT_TYPE alertType, char* format, ...)
 	if (g_isMetamod)
 		RETURN_META(MRES_IGNORED);
 
-	(*g_engfuncs.pfnAlertMessage) (alertType, buffer);
+	(*g_engfuncs.pfnAlertMessage) (alertType, "%s", buffer);
 }
 
 gamedll_funcs_t gameDLLFunc;
@@ -3414,12 +3404,14 @@ exportc int GetEntityAPI2(DLL_FUNCTIONS* functionTable, int* /*interfaceVersion*
 	// engine, and then calls the MOD DLL's version of GetEntityAPI to get the REAL gamedll
 	// functions this time (to use in the bot code).
 
-	cmemset(functionTable, 0, sizeof(DLL_FUNCTIONS));
+	if (functionTable == nullptr)
+		return false;
+	*functionTable = DLL_FUNCTIONS{};
 
 	if (!g_isMetamod)
 	{
 		// pass other DLLs engine callbacks to function table...
-		if ((*g_entityAPI) (&g_functionTable, 140) == 0)
+		if (g_entityAPI == nullptr || (*g_entityAPI) (&g_functionTable, 140) == 0)
 		{
 			AddLogEntry(LOG_FATAL, "GetEntityAPI2: ERROR - Not Initialized.");
 			return false;  // error initializing function table!!!
@@ -3435,7 +3427,6 @@ exportc int GetEntityAPI2(DLL_FUNCTIONS* functionTable, int* /*interfaceVersion*
 	functionTable->pfnSpawn = Spawn;
 	functionTable->pfnClientConnect = ClientConnect;
 	functionTable->pfnClientDisconnect = ClientDisconnect;
-	functionTable->pfnClientUserInfoChanged = ClientUserInfoChanged;
 	functionTable->pfnClientCommand = ClientCommand;
 	functionTable->pfnServerActivate = ServerActivate;
 	functionTable->pfnServerDeactivate = ServerDeactivate;
@@ -3477,7 +3468,7 @@ exportc int GetNewDLLFunctions(NEW_DLL_FUNCTIONS* functionTable, int* interfaceV
 	// pass them too, else the DLL interfacing wouldn't be complete and the game possibly wouldn't
 	// run properly.
 
-	if (g_getNewEntityAPI == nullptr)
+	if (functionTable == nullptr || interfaceVersion == nullptr || g_getNewEntityAPI == nullptr)
 		return false;
 
 	if (!(*g_getNewEntityAPI) (functionTable, interfaceVersion))
@@ -3524,6 +3515,9 @@ unsigned int pfnGetPlayerWONId(edict_t* e)
 
 exportc int GetEngineFunctions(enginefuncs_t* functionTable, int* /*interfaceVersion*/)
 {
+	if (functionTable == nullptr)
+		return false;
+
 	if (g_isMetamod)
 		cmemset(functionTable, 0, sizeof(enginefuncs_t));
 
@@ -3573,6 +3567,8 @@ exportc int Meta_Query(char* ifvers, plugin_info_t** pPlugInfo, mutil_funcs_t* p
 	// version, for ensuring compatibility with the current version of the running metamod.
 
 	// keep track of the pointers to metamod function tables metamod gives us
+	if (ifvers == nullptr || pPlugInfo == nullptr || pMetaUtilFuncs == nullptr)
+		return false;
 	gpMetaUtilFuncs = pMetaUtilFuncs;
 	*pPlugInfo = &Plugin_info;
 
@@ -3585,8 +3581,9 @@ exportc int Meta_Query(char* ifvers, plugin_info_t** pPlugInfo, mutil_funcs_t* p
 		LOG_MESSAGE(PLID, "%s: meta-interface version mismatch (metamod: %s, %s: %s)", Plugin_info.name, ifvers, Plugin_info.name, Plugin_info.ifvers);
 
 		// if plugin has later interface version, it's incompatible (update metamod)
-		sscanf(ifvers, "%d:%d", &metaMajor, &metaMinor);
-		sscanf(META_INTERFACE_VERSION, "%d:%d", &pluginMajor, &pluginMinor);
+		if (sscanf(ifvers, "%4d:%4d", &metaMajor, &metaMinor) != 2 ||
+			sscanf(META_INTERFACE_VERSION, "%4d:%4d", &pluginMajor, &pluginMinor) != 2)
+			return false;
 
 		if (pluginMajor > metaMajor || (pluginMajor == metaMajor && pluginMinor > metaMinor))
 		{
@@ -3616,6 +3613,9 @@ exportc int Meta_Attach(PLUG_LOADTIME now, metamod_funcs_t* functionTable, meta_
 	// our initialization stuff, like registering CVARs and dedicated server commands.
 
 	// are we allowed to load this plugin now ?
+	if (gpMetaUtilFuncs == nullptr || functionTable == nullptr || pMGlobals == nullptr ||
+		pGamedllFuncs == nullptr || pGamedllFuncs->dllapi_table == nullptr)
+		return false;
 	if (now > Plugin_info.loadable)
 	{
 		LOG_CONSOLE(PLID, "%s: plugin NOT attaching (can't load plugin right now)", Plugin_info.name);
@@ -3638,10 +3638,9 @@ exportc int Meta_Detach(PLUG_LOADTIME now, PL_UNLOAD_REASON reason)
 	// to prevent unloading the plugin if its processing should not be interrupted.
 
 	// is metamod allowed to unload the plugin?
-	if (now > Plugin_info.unloadable && reason != PNL_CMD_FORCED)
+	if (now > Plugin_info.unloadable)
 	{
-		LOG_CONSOLE(PLID, "%s: plugin not detaching (can't unload plugin right now)", Plugin_info.name);
-		LOG_MMERROR(PLID, "%s: plugin not detaching (can't unload plugin right now)", Plugin_info.name);
+		LOG_CONSOLE(PLID, "%s: restart the server to unload registered engine commands (reason %d)", Plugin_info.name, reason);
 
 		return false; // returning false prevents metamod from unloading this plugin
 	}
@@ -3695,13 +3694,15 @@ DLL_GIVEFNPTRSTODLL GiveFnptrsToDll(enginefuncs_t* functionTable, globalvars_t* 
 	};
 
 	// get the engine functions from the engine...
-	cmemcpy(&g_engfuncs, functionTable, sizeof(enginefuncs_t));
+	if (functionTable == nullptr || pGlobals == nullptr)
+		return;
+	g_engfuncs = *functionTable;
 	g_pGlobals = pGlobals;
 
 	ModSupport_t* knownMod = nullptr;
 	char gameDLLName[256];
 
-	for (int i = 0; s_supportedMods[i].name; i++)
+	for (int i = 0; s_supportedMods[i].name[0] != '\0'; i++)
 	{
 		ModSupport_t* mod = &s_supportedMods[i];
 
@@ -3745,6 +3746,7 @@ DLL_GIVEFNPTRSTODLL GiveFnptrsToDll(enginefuncs_t* functionTable, globalvars_t* 
 				FREE_FILE(buffer);
 			}
 
+			delete g_gameLib;
 			g_gameLib = new(std::nothrow) Library(gameDLLName);
 		}
 	}
@@ -3759,13 +3761,15 @@ DLL_GIVEFNPTRSTODLL GiveFnptrsToDll(enginefuncs_t* functionTable, globalvars_t* 
 	g_getNewEntityAPI = (NewEntityAPI_t)g_gameLib->GetFunctionAddr("GetNewDLLFunctions");
 	g_serverBlendingAPI = (BlendAPI_t)g_gameLib->GetFunctionAddr("Server_GetBlendingInterface");
 
-	if (g_funcPointers == nullptr || g_entityAPI == nullptr || g_getNewEntityAPI == nullptr || g_serverBlendingAPI == nullptr)
+	if (g_funcPointers == nullptr || g_entityAPI == nullptr)
 		return;
 
-	GetEngineFunctions(functionTable, nullptr);
+	static enginefuncs_t gameEngineFunctions;
+	gameEngineFunctions = g_engfuncs;
+	GetEngineFunctions(&gameEngineFunctions, nullptr);
 
 	// give the engine functions to the other DLL...
-	(*g_funcPointers) (functionTable, pGlobals);
+	(*g_funcPointers) (&gameEngineFunctions, pGlobals);
 }
 
 DLL_ENTRYPOINT
@@ -3795,7 +3799,7 @@ void entityFunction (entvars_t *pev) \
 { \
 	static EntityPtr_t funcPtr = nullptr; \
 	\
-	if (funcPtr == nullptr) \
+	if (funcPtr == nullptr && g_gameLib != nullptr) \
 		funcPtr = (EntityPtr_t) g_gameLib->GetFunctionAddr (#entityFunction); \
 	\
 	if (funcPtr == nullptr) \

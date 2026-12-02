@@ -31,10 +31,14 @@ ConVar::ConVar(const char* name, const char* initval, VarType type)
 
 void Engine::RegisterVariable(const char* variable, const char* value, VarType varType, ConVar* self)
 {
-    VarPair newVariable;
+    if (m_regCount >= MAX_BOTVARS)
+        return;
+
+    VarPair newVariable{};
 
     newVariable.reg.name = const_cast <char*> (variable);
     newVariable.reg.string = const_cast <char*> (value);
+    newVariable.reg.value = strtof(value, nullptr);
 
     int engineFlags = FCVAR_EXTDLL;
 
@@ -48,8 +52,8 @@ void Engine::RegisterVariable(const char* variable, const char* value, VarType v
     newVariable.reg.flags = engineFlags;
     newVariable.self = self;
 
-    cmemcpy(&m_regVars[m_regCount], &newVariable, sizeof(VarPair));
-    m_regCount++;
+    m_regVars[m_regCount] = newVariable;
+    self->m_eptr = &m_regVars[m_regCount++].reg;
 }
 
 void Engine::PushRegisteredConVarsToEngine(void)
@@ -58,11 +62,9 @@ void Engine::PushRegisteredConVarsToEngine(void)
     {
         VarPair* ptr = &m_regVars[i];
 
-        if (ptr == nullptr)
-            break;
-
         g_engfuncs.pfnCVarRegister(&ptr->reg);
-        ptr->self->m_eptr = g_engfuncs.pfnCVarGetPointer(ptr->reg.name);
+        if (cvar_t* registered = g_engfuncs.pfnCVarGetPointer(ptr->reg.name))
+            ptr->self->m_eptr = registered;
     }
 }
 
@@ -79,7 +81,7 @@ void Engine::GetGameConVarsPointers(void)
 
     // if buytime is null, just set it to round time
     if (m_gameVars[GVAR_BUYTIME] == nullptr)
-        m_gameVars[GVAR_BUYTIME] = m_gameVars[3];
+        m_gameVars[GVAR_BUYTIME] = m_gameVars[GVAR_ROUNDTIME];
 }
 
 const Vector& Engine::GetGlobalVector(GlobalVector id)
@@ -123,52 +125,56 @@ void Engine::BuildGlobalVectors(const Vector& on)
 
 bool Engine::IsFootstepsOn(void)
 {
-    return m_gameVars[GVAR_FOOTSTEPS]->value > 0;
+    return m_gameVars[GVAR_FOOTSTEPS] == nullptr || m_gameVars[GVAR_FOOTSTEPS]->value > 0;
 }
 
 float Engine::GetC4TimerTime(void)
 {
-    return m_gameVars[GVAR_C4TIMER]->value;
+    return m_gameVars[GVAR_C4TIMER] != nullptr ? m_gameVars[GVAR_C4TIMER]->value : 35.0f;
 }
 
 float Engine::GetBuyTime(void)
 {
-    return m_gameVars[GVAR_BUYTIME]->value;
+    return m_gameVars[GVAR_BUYTIME] != nullptr ? m_gameVars[GVAR_BUYTIME]->value : GetRoundTime();
 }
 
 float Engine::GetRoundTime(void)
 {
-    return m_gameVars[GVAR_ROUNDTIME]->value;
+    return m_gameVars[GVAR_ROUNDTIME] != nullptr ? m_gameVars[GVAR_ROUNDTIME]->value : 5.0f;
 }
 
 float Engine::GetFreezeTime(void)
 {
-    return m_gameVars[GVAR_FREEZETIME]->value;
+    return m_gameVars[GVAR_FREEZETIME] != nullptr ? m_gameVars[GVAR_FREEZETIME]->value : 0.0f;
 }
 
 int Engine::GetGravity(void)
 {
-    return static_cast <int> (m_gameVars[GVAR_GRAVITY]->value);
+    const float gravity = m_gameVars[GVAR_GRAVITY] != nullptr ? m_gameVars[GVAR_GRAVITY]->value : 800.0f;
+    return gravity >= 0.0f && gravity < static_cast<float>(INT_MAX) ? static_cast<int>(gravity) : 800;
 }
 
 int Engine::GetDeveloperLevel(void)
 {
-    return static_cast <int> (m_gameVars[GVAR_DEVELOPER]->value);
+    const float developer = m_gameVars[GVAR_DEVELOPER] != nullptr ? m_gameVars[GVAR_DEVELOPER]->value : 0.0f;
+    return developer >= 0.0f && developer < static_cast<float>(INT_MAX) ? static_cast<int>(developer) : 0;
 }
 
 bool Engine::IsFriendlyFireOn(void)
 {
-    return m_gameVars[GVAR_FRIENDLYFIRE]->value > 0;
+    return m_gameVars[GVAR_FRIENDLYFIRE] != nullptr && m_gameVars[GVAR_FRIENDLYFIRE]->value > 0;
 }
 
 void Engine::PrintServer(const char* format, ...)
 {
-    static char buffer[1024];
+    char buffer[1024];
     va_list ap;
 
     va_start(ap, format);
-    vsprintf(buffer, format, ap);
+    const int written = vsnprintf(buffer, sizeof(buffer) - 1, format, ap);
     va_end(ap);
+    if (written < 0)
+        return;
 
     cstrcat(buffer, "\n");
 
@@ -177,12 +183,12 @@ void Engine::PrintServer(const char* format, ...)
 
 int Engine::GetMaxClients(void)
 {
-    return g_pGlobals->maxClients;
+    return g_pGlobals != nullptr ? cclamp(g_pGlobals->maxClients, 0, ARRAYSIZE_HLSDK(m_clients)) : 0;
 }
 
 float Engine::GetTime(void)
 {
-    return g_pGlobals->time;
+    return g_pGlobals != nullptr ? g_pGlobals->time : 0.0f;
 }
 
 void Engine::PrintAllClients(PrintType printType, const char* format, ...)
@@ -191,8 +197,10 @@ void Engine::PrintAllClients(PrintType printType, const char* format, ...)
     va_list ap;
 
     va_start(ap, format);
-    vsprintf(buffer, format, ap);
+    const int written = vsnprintf(buffer, sizeof(buffer), format, ap);
     va_end(ap);
+    if (written < 0)
+        return;
 
     if (printType == PRINT_CONSOLE)
     {
@@ -201,44 +209,38 @@ void Engine::PrintAllClients(PrintType printType, const char* format, ...)
             const Client& client = GetClientByIndex(i);
 
             if (client.IsPlayer())
-                client.Print(PRINT_CONSOLE, buffer);
+                client.Print(PRINT_CONSOLE, "%s", buffer);
         }
     }
     else
     {
-        cstrcat(buffer, "\n");
-
-        g_engfuncs.pfnMessageBegin(MSG_BROADCAST, g_netMsg->GetId(NETMSG_TEXTMSG), nullptr, nullptr);
+        const int messageId = g_netMsg->GetId(NETMSG_TEXTMSG);
+        if (!g_sendMessage || messageId <= 0)
+            return;
+        char text[191];
+        snprintf(text, sizeof(text), "%.189s\n", buffer);
+        g_engfuncs.pfnMessageBegin(MSG_BROADCAST, messageId, nullptr, nullptr);
         g_engfuncs.pfnWriteByte(printType == PRINT_CENTER ? 4 : 3);
-        g_engfuncs.pfnWriteString(buffer);
+        g_engfuncs.pfnWriteString(text);
         g_engfuncs.pfnMessageEnd();
     }
 }
 
-#pragma warning (disable : 4172)
-const Entity& Engine::GetEntityByIndex(int index)
+Entity Engine::GetEntityByIndex(int index)
 {
-    return g_engfuncs.pfnPEntityOfEntIndex(index);
+    return g_pGlobals != nullptr && index >= 0 && index < g_pGlobals->maxEntities ? INDEXENT(index) : nullptr;
 }
-#pragma warning (default : 4172)
 
 const Client& Engine::GetClientByIndex(int index)
 {
-    return m_clients[index];
+    static const Client empty;
+    return index >= 0 && index < ARRAYSIZE_HLSDK(m_clients) ? m_clients[index] : empty;
 }
 
 void Engine::MaintainClients(void)
 {
-    for (const auto& client : g_clients)
-    {
-        if (client.index < 0)
-            continue;
-
-        if (FNullEnt(client.ent))
-            continue;
-
-        m_clients[client.index].Maintain(g_engfuncs.pfnPEntityOfEntIndex(client.index));
-    }
+    for (int i = 0; i < ARRAYSIZE_HLSDK(m_clients); ++i)
+        m_clients[i].Maintain(g_clients[i].ent);
 }
 
 void Engine::DrawLine(const Client& client, const Vector& start, const Vector& end, const Color& color, int width, int noise, int speed, int life, int lineType)
@@ -325,7 +327,7 @@ Vector Client::GetOrigin(void) const
 
 bool Client::IsAlive(void) const
 {
-    return !!(m_flags & CLIENT_ALIVE | CLIENT_VALID);
+    return (m_flags & (CLIENT_ALIVE | CLIENT_VALID)) == (CLIENT_ALIVE | CLIENT_VALID);
 }
 
 void Client::Maintain(const Entity& ent)
@@ -335,11 +337,12 @@ void Client::Maintain(const Entity& ent)
         m_ent = ent;
 
         m_safeOrigin = ent.GetOrigin();
-        m_flags |= ent.IsAlive() ? CLIENT_VALID | CLIENT_ALIVE : CLIENT_VALID;
+        m_flags = ent.IsAlive() ? CLIENT_VALID | CLIENT_ALIVE : CLIENT_VALID;
     }
     else
     {
+        m_ent = nullptr;
         m_safeOrigin = nullvec;
-        m_flags = ~(CLIENT_VALID | CLIENT_ALIVE);
+        m_flags = 0;
     }
 }

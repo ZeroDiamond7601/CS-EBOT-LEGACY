@@ -69,7 +69,7 @@ void Bot::PushMessageQueue(int message)
 				if (m_isAlive == bot->m_isAlive)
 				{
 					bot->m_sayTextBuffer.entityIndex = m_index;
-					cstrcpy(bot->m_sayTextBuffer.sayText, m_tempStrings);
+					snprintf(bot->m_sayTextBuffer.sayText, sizeof(bot->m_sayTextBuffer.sayText), "%s", m_tempStrings);
 				}
 			}
 		}
@@ -268,12 +268,6 @@ void Bot::ZombieModeAi(void)
 	if (!m_isSlowThink)
 		return;
 
-	extern ConVar ebot_random_join_quit;
-	if (ebot_random_join_quit.GetBool() && m_stayTime > 0.0f && m_stayTime < engine->GetTime() && ChanceOf(25))
-	{
-		Kick();
-		return;
-	}
 
 	edict_t* entity = nullptr;
 	if (FNullEnt(m_enemy) && FNullEnt(m_moveTargetEntity))
@@ -432,7 +426,7 @@ bool Bot::IsBehindSmokeClouds(edict_t* ent)
 	while (!FNullEnt(pentGrenade = FIND_ENTITY_BY_CLASSNAME(pentGrenade, "grenade")))
 	{
 		// if grenade is invisible don't care for it
-		if ((pentGrenade->v.effects & EF_NODRAW) || !(pentGrenade->v.flags & (FL_ONGROUND | FL_PARTIALGROUND)) || cstrcmp(STRING(pentGrenade->v.model) + 9, "smokegrenade.mdl"))
+		if ((pentGrenade->v.effects & EF_NODRAW) || !(pentGrenade->v.flags & (FL_ONGROUND | FL_PARTIALGROUND)) || cstrcmp(GetWorldModelName(pentGrenade), "smokegrenade.mdl"))
 			continue;
 
 		// check if visible to the bot
@@ -517,7 +511,7 @@ bool Bot::RateGroundWeapon(edict_t* ent)
 
 	for (int i = 0; i < Const_NumWeapons; i++)
 	{
-		if (cstrcmp(weaponTab[*ptr].modelName, STRING(ent->v.model) + 9) == 0)
+		if (cstrcmp(weaponTab[*ptr].modelName, GetWorldModelName(ent)) == 0)
 		{
 			groundIndex = i;
 			break;
@@ -698,9 +692,9 @@ void Bot::FindItem(void)
 		}
 		else if (cstrncmp("hostage_entity", STRING(ent->v.classname), 14) == 0)
 			pickupType = PICKTYPE_HOSTAGE;
-		else if (cstrncmp("weaponbox", STRING(ent->v.classname), 9) == 0 && cstrcmp(STRING(ent->v.model) + 9, "backpack.mdl") == 0)
+		else if (cstrncmp("weaponbox", STRING(ent->v.classname), 9) == 0 && cstrcmp(GetWorldModelName(ent), "backpack.mdl") == 0)
 			pickupType = PICKTYPE_DROPPEDC4;
-		else if (!m_isUsingGrenade && cstrncmp("weaponbox", STRING(ent->v.classname), 9) == 0 && cstrcmp(STRING(ent->v.model) + 9, "backpack.mdl") == 0)
+		else if (!m_isUsingGrenade && cstrncmp("weaponbox", STRING(ent->v.classname), 9) == 0 && cstrcmp(GetWorldModelName(ent), "backpack.mdl") == 0)
 			pickupType = PICKTYPE_DROPPEDC4;
 		else if (!m_isUsingGrenade && (cstrncmp("weaponbox", STRING(ent->v.classname), 9) == 0 || cstrncmp("armoury_entity", STRING(ent->v.classname), 14) == 0 || cstrncmp("csdm", STRING(ent->v.classname), 4) == 0))
 			pickupType = PICKTYPE_WEAPON;
@@ -708,7 +702,7 @@ void Bot::FindItem(void)
 			pickupType = PICKTYPE_SHIELDGUN;
 		else if (!m_hasDefuser && cstrncmp("item_thighpack", STRING(ent->v.classname), 14) == 0 && m_team == TEAM_COUNTER)
 			pickupType = PICKTYPE_DEFUSEKIT;
-		else if (cstrncmp("grenade", STRING(ent->v.classname), 7) == 0 && cstrcmp(STRING(ent->v.model) + 9, "c4.mdl") == 0)
+		else if (cstrncmp("grenade", STRING(ent->v.classname), 7) == 0 && cstrcmp(GetWorldModelName(ent), "c4.mdl") == 0)
 			pickupType = PICKTYPE_PLANTEDC4;
 		else
 		{
@@ -720,7 +714,7 @@ void Bot::FindItem(void)
 				if (m_team != g_entityTeam[i] || (g_entityTeam[i] != TEAM_COUNTER && g_entityTeam[i] != TEAM_TERRORIST))
 					continue;
 
-				if (ent != INDEXENT(g_entityId[i]))
+				if (ent != GetTrackedEntity(i))
 					continue;
 
 				pickupType = PICKTYPE_GETENTITY;
@@ -740,7 +734,7 @@ void Bot::FindItem(void)
 
 		if (!ItemIsVisible(entityOrigin, const_cast <char*> (STRING(ent->v.classname))))
 		{
-			if (cstrncmp("grenade", STRING(ent->v.classname), 7) != 0 || cstrcmp(STRING(ent->v.model) + 9, "c4.mdl") != 0)
+			if (cstrncmp("grenade", STRING(ent->v.classname), 7) != 0 || cstrcmp(GetWorldModelName(ent), "c4.mdl") != 0)
 				continue;
 
 			if (distance > SquaredF(80.0f))
@@ -752,39 +746,45 @@ void Bot::FindItem(void)
 			allowPickup = true;
 		else if (pickupType == PICKTYPE_WEAPON)
 		{
-			int weaponCarried = GetBestWeaponCarried();
-			int secondaryWeaponCarried = GetBestSecondaryWeaponCarried();
-
-			int weaponAmmoMax, secondaryWeaponAmmoMax;
-			secondaryWeaponAmmoMax = g_weaponDefs[g_weaponSelect[secondaryWeaponCarried].id].ammo1Max;
-			weaponAmmoMax = g_weaponDefs[g_weaponSelect[weaponCarried].id].ammo1Max;
-
-			if (secondaryWeaponCarried < 7 && (m_ammo[g_weaponSelect[secondaryWeaponCarried].id] > 0.3 * secondaryWeaponAmmoMax) && cstrcmp(STRING(ent->v.model) + 9, "w_357ammobox.mdl") == 0)
-				allowPickup = false;
-			else if (!m_isVIP && weaponCarried >= 7 && (m_ammo[g_weaponSelect[weaponCarried].id] > 0.3 * weaponAmmoMax) && cstrncmp(STRING(ent->v.model) + 9, "w_", 2) == 0)
+			const int* preferences = g_weaponPrefs[m_personality];
+			const WeaponSelect& carried = g_weaponSelect[preferences[GetBestWeaponCarried()]];
+			const int weaponCarried = carried.id;
+			const int secondaryWeaponCarried = g_weaponSelect[preferences[GetBestSecondaryWeaponCarried()]].id;
+			const auto hasAmmoReserve = [this](int weapon)
 			{
-				if (cstrcmp(STRING(ent->v.model) + 9, "w_9mmarclip.mdl") == 0 && !(weaponCarried == WEAPON_FAMAS || weaponCarried == WEAPON_AK47 || weaponCarried == WEAPON_M4A1 || weaponCarried == WEAPON_GALIL || weaponCarried == WEAPON_AUG || weaponCarried == WEAPON_SG552))
+				const WeaponProperty& definition = g_weaponDefs[weapon];
+				return (pev->weapons & (1u << weapon)) &&
+					definition.ammo1 >= 0 && definition.ammo1 < MAX_AMMO_SLOTS &&
+					definition.ammo1Max > 0 && m_ammo[definition.ammo1] > 0.3f * definition.ammo1Max;
+			};
+
+			if (secondaryWeaponCarried != WEAPON_KNIFE && hasAmmoReserve(secondaryWeaponCarried) && cstrcmp(GetWorldModelName(ent), "w_357ammobox.mdl") == 0)
+				allowPickup = false;
+			else if (!m_isVIP && carried.buyGroup >= 2 && weaponCarried != WEAPON_SHIELDGUN &&
+				hasAmmoReserve(weaponCarried) && cstrncmp(GetWorldModelName(ent), "w_", 2) == 0)
+			{
+				if (cstrcmp(GetWorldModelName(ent), "w_9mmarclip.mdl") == 0 && !(weaponCarried == WEAPON_FAMAS || weaponCarried == WEAPON_AK47 || weaponCarried == WEAPON_M4A1 || weaponCarried == WEAPON_GALIL || weaponCarried == WEAPON_AUG || weaponCarried == WEAPON_SG552))
 					allowPickup = false;
-				else if (cstrcmp(STRING(ent->v.model) + 9, "w_shotbox.mdl") == 0 && !(weaponCarried == WEAPON_M3 || weaponCarried == WEAPON_XM1014))
+				else if (cstrcmp(GetWorldModelName(ent), "w_shotbox.mdl") == 0 && !(weaponCarried == WEAPON_M3 || weaponCarried == WEAPON_XM1014))
 					allowPickup = false;
-				else if (cstrcmp(STRING(ent->v.model) + 9, "w_9mmclip.mdl") == 0 && !(weaponCarried == WEAPON_MP5 || weaponCarried == WEAPON_TMP || weaponCarried == WEAPON_P90 || weaponCarried == WEAPON_MAC10 || weaponCarried == WEAPON_UMP45))
+				else if (cstrcmp(GetWorldModelName(ent), "w_9mmclip.mdl") == 0 && !(weaponCarried == WEAPON_MP5 || weaponCarried == WEAPON_TMP || weaponCarried == WEAPON_P90 || weaponCarried == WEAPON_MAC10 || weaponCarried == WEAPON_UMP45))
 					allowPickup = false;
-				else if (cstrcmp(STRING(ent->v.model) + 9, "w_crossbow_clip.mdl") == 0 && !(weaponCarried == WEAPON_AWP || weaponCarried == WEAPON_G3SG1 || weaponCarried == WEAPON_SCOUT || weaponCarried == WEAPON_SG550))
+				else if (cstrcmp(GetWorldModelName(ent), "w_crossbow_clip.mdl") == 0 && !(weaponCarried == WEAPON_AWP || weaponCarried == WEAPON_G3SG1 || weaponCarried == WEAPON_SCOUT || weaponCarried == WEAPON_SG550))
 					allowPickup = false;
-				else if (cstrcmp(STRING(ent->v.model) + 9, "w_chainammo.mdl") == 0 && weaponCarried == WEAPON_M249)
+				else if (cstrcmp(GetWorldModelName(ent), "w_chainammo.mdl") == 0 && weaponCarried != WEAPON_M249)
 					allowPickup = false;
 			}
 			else if (m_isVIP || !RateGroundWeapon(ent))
 				allowPickup = false;
-			else if (pev->health >= 100 && cstrcmp(STRING(ent->v.model) + 9, "medkit.mdl") == 0)
+			else if (pev->health >= 100 && cstrcmp(GetWorldModelName(ent), "medkit.mdl") == 0)
 				allowPickup = false;
-			else if (pev->armorvalue >= 100 && (cstrcmp(STRING(ent->v.model) + 9, "kevlar.mdl") == 0 || cstrcmp(STRING(ent->v.model) + 9, "battery.mdl") == 0)) // armor vest
+			else if (pev->armorvalue >= 100 && (cstrcmp(GetWorldModelName(ent), "kevlar.mdl") == 0 || cstrcmp(GetWorldModelName(ent), "battery.mdl") == 0)) // armor vest
 				allowPickup = false;
-			else if (pev->weapons & (1 << WEAPON_FBGRENADE) && cstrcmp(STRING(ent->v.model) + 9, "flashbang.mdl") == 0) // concussion grenade
+			else if (pev->weapons & (1 << WEAPON_FBGRENADE) && cstrcmp(GetWorldModelName(ent), "flashbang.mdl") == 0) // concussion grenade
 				allowPickup = false;
-			else if (pev->weapons & (1 << WEAPON_HEGRENADE) && cstrcmp(STRING(ent->v.model) + 9, "hegrenade.mdl") == 0) // explosive grenade
+			else if (pev->weapons & (1 << WEAPON_HEGRENADE) && cstrcmp(GetWorldModelName(ent), "hegrenade.mdl") == 0) // explosive grenade
 				allowPickup = false;
-			else if (pev->weapons & (1 << WEAPON_SMGRENADE) && cstrcmp(STRING(ent->v.model) + 9, "smokegrenade.mdl") == 0) // smoke grenade
+			else if (pev->weapons & (1 << WEAPON_SMGRENADE) && cstrcmp(GetWorldModelName(ent), "smokegrenade.mdl") == 0) // smoke grenade
 				allowPickup = false;
 		}
 		else if (pickupType == PICKTYPE_SHIELDGUN)
@@ -809,6 +809,8 @@ void Bot::FindItem(void)
 				if (m_skill > 80 && ChanceOf(50) && GetCurrentTaskID() != TASK_GOINGFORCAMP && GetCurrentTaskID() != TASK_CAMP)
 				{
 					int index = FindDefendWaypoint(entityOrigin);
+					if (!IsValidWaypoint(index))
+						continue;
 					m_campposition = g_waypoint->GetPath(index)->origin;
 					PushTask(TASK_GOINGFORCAMP, TASKPRI_GOINGFORCAMP, index, ebot_camp_max.GetFloat(), true);
 					m_campButtons |= IN_DUCK;
@@ -825,6 +827,8 @@ void Bot::FindItem(void)
 					m_defendedBomb = true;
 
 					int index = FindDefendWaypoint(entityOrigin);
+					if (!IsValidWaypoint(index))
+						continue;
 					float timeMidBlowup = g_timeBombPlanted + ((engine->GetC4TimerTime() * 0.5f) + engine->GetC4TimerTime() * 0.25f) - g_waypoint->GetTravelTime(m_moveSpeed, pev->origin, g_waypoint->GetPath(index)->origin);
 
 					if (timeMidBlowup > engine->GetTime())
@@ -874,7 +878,8 @@ void Bot::FindItem(void)
 				if (m_skill > 80 && CRandomInt(0, 100) < 90)
 				{
 					int index = FindDefendWaypoint(entityOrigin);
-
+					if (!IsValidWaypoint(index))
+						continue;
 					m_campposition = g_waypoint->GetPath(index)->origin;
 
 					PushTask(TASK_GOINGFORCAMP, TASKPRI_GOINGFORCAMP, index, engine->GetTime() + ebot_camp_max.GetFloat(), false);
@@ -896,6 +901,8 @@ void Bot::FindItem(void)
 					m_defendedBomb = true;
 
 					int index = FindDefendWaypoint(entityOrigin);
+					if (!IsValidWaypoint(index))
+						continue;
 					float timeBlowup = g_timeBombPlanted + engine->GetC4TimerTime() - g_waypoint->GetTravelTime(pev->maxspeed, pev->origin, g_waypoint->GetPath(index)->origin);
 
 					RemoveCertainTask(TASK_MOVETOPOSITION); // remove any move tasks
@@ -2023,7 +2030,8 @@ void Bot::PushTask(BotTask id, float desire, int data, float time, bool resume, 
 	item.time = time;
 	item.resume = resume;
 
-	m_tasks.Push(item);
+	if (!m_tasks.Push(item))
+		return;
 
 	DeleteSearchNodes();
 	IgnoreCollisionShortly();
@@ -2055,7 +2063,11 @@ TaskItem* Bot::GetCurrentTask(void)
 		task.time = 0.0f;
 		task.resume = true;
 
-		m_tasks.Push(task);
+		if (!m_tasks.Push(task))
+		{
+			m_defaultTask = task;
+			return &m_defaultTask;
+		}
 	}
 
 	return &m_tasks.Last();
@@ -2074,7 +2086,7 @@ void Bot::RemoveCertainTask(BotTask id)
 		return;
 	}
 
-	ITERATE_ARRAY(m_tasks, i)
+	for (int i = m_tasks.GetElementNumber() - 1; i >= 0; --i)
 	{
 		if (m_tasks[i].id == id)
 			m_tasks.RemoveAt(i);
@@ -2204,7 +2216,7 @@ void Bot::CheckGrenadeThrow(void)
 				// search waypoints
 				g_waypoint->FindInRadius(enemyPredict, searchRadius, searchTab, &count);
 
-				while (count > 0)
+				while (count >= 0)
 				{
 					allowThrowing = true;
 
@@ -2306,6 +2318,11 @@ bool Bot::ReactOnEnemy(void)
 		const int ownIndex = IsValidWaypoint(m_currentWaypointIndex) ? m_currentWaypointIndex : (m_cachedWaypointIndex = g_waypoint->FindNearest(pev->origin, 999999.0f, -1, GetEntity()));
 		const int enemyIndex = g_waypoint->FindNearest(m_enemyOrigin, 999999.0f, -1, GetEntity());
 		const auto currentWaypoint = g_waypoint->GetPath(ownIndex);
+		if (currentWaypoint == nullptr || !IsValidWaypoint(enemyIndex))
+		{
+			m_enemyReachableTimer = AddTime(0.5f);
+			return m_isEnemyReachable = false;
+		}
 
 		if (m_isZombieBot)
 		{
@@ -3089,6 +3106,8 @@ void Bot::CheckRadioCommands(void)
 				DeleteSearchNodes();
 
 				int index = FindDefendWaypoint(GetTopOrigin(m_radioEntity));
+				if (!IsValidWaypoint(index))
+					break;
 				m_campposition = g_waypoint->GetPath(index)->origin;
 				PushTask(TASK_GOINGFORCAMP, TASKPRI_GOINGFORCAMP, index, engine->GetTime() + 9999.0f, true);
 				m_campButtons |= IN_DUCK;
@@ -3304,8 +3323,10 @@ void Bot::ChooseAimDirection(void)
 
 			if (recalcPath)
 			{
-				m_lookAt = g_waypoint->GetPath(GetCampAimingWaypoint())->origin;
-				m_camp = m_lookAt;
+				const int aimIndex = GetCampAimingWaypoint();
+				if (IsValidWaypoint(aimIndex))
+					m_camp = g_waypoint->GetPath(aimIndex)->origin;
+				m_lookAt = m_camp;
 
 				m_timeNextTracking = engine->GetTime() + 0.54f;
 				m_trackingEdict = m_lastEnemy;
@@ -3385,10 +3406,11 @@ void Bot::ChooseAimDirection(void)
 				m_lookAt = m_lastEnemyOrigin;
 			m_aimStopTime = 0.0f;
 		}
-		else if (!m_navNode.IsEmpty() && m_navNode.HasNext())
-			m_lookAt = g_waypoint->GetPath(m_navNode.Next())->origin + pev->view_ofs;
 		else
-			m_lookAt = m_destOrigin + pev->velocity + pev->view_ofs;
+		{
+			const Path* next = g_waypoint->GetPath(m_navNode.Next());
+			m_lookAt = (next != nullptr ? next->origin : m_destOrigin + pev->velocity) + pev->view_ofs;
+		}
 	}
 
 	if (m_lookAt == nullvec)
@@ -3399,6 +3421,8 @@ void Bot::ChooseAimDirection(void)
 
 void Bot::RunPlayer(void)
 {
+	if (m_localNavigation.active)
+		PrepareLocalMovement();
 	m_msecVal = (engine->GetTime() - m_msecInterval) * 1000.0f;
 	m_msecInterval = engine->GetTime();
 	(*g_engfuncs.pfnRunPlayerMove) (GetEntity(), m_moveAngles, m_moveSpeed, m_strafeSpeed, 0.0f, static_cast <unsigned short> (pev->button), static_cast <uint8_t> (pev->impulse), static_cast <uint8_t> (m_msecVal));
@@ -3415,23 +3439,27 @@ void Bot::Think(void)
 	m_frameInterval = engine->GetTime() - m_lastThinkTime;
 	m_lastThinkTime = engine->GetTime();
 
+	const bool localNavigation = UpdateLocalNavigationMode();
+	if (localNavigation)
+	{
+		const int team = GetTeam(GetEntity());
+		const bool alive = IsAlive(GetEntity());
+		if (team != m_team || alive != m_isAlive)
+		{
+			if (alive && m_isAlive && team != m_team && ebot_debug.GetInt() > 0)
+				ServerPrint("Local bot #%d switched role from team %d to %d", GetIndex(), m_team, team);
+			ResetLocalNavigation();
+		}
+		m_team = team;
+		m_isAlive = alive;
+		m_isZombieBot = team == TEAM_TERRORIST;
+	}
+
 	if (m_slowthinktimer < engine->GetTime())
 	{
 		m_isSlowThink = true;
 		SecondThink();
 
-		if (m_stayTime <= 0.0f)
-		{
-			extern ConVar ebot_random_join_quit;
-			if (ebot_random_join_quit.GetBool())
-			{
-				extern ConVar ebot_stay_min;
-				extern ConVar ebot_stay_max;
-				m_stayTime = engine->GetTime() + CRandomFloat(ebot_stay_min.GetFloat(), ebot_stay_max.GetFloat());
-			}
-			else
-				m_stayTime = engine->GetTime() + 999999.0f;
-		}
 
 		if (FNullEnt(m_breakableEntity) || m_breakableEntity->v.health <= 0.0f)
 		{
@@ -3465,7 +3493,7 @@ void Bot::Think(void)
 			m_chosenGoalIndex = CRandomInt(0, g_numWaypoints - 1);
 
 		if (m_slowthinktimer < engine->GetTime())
-			m_slowthinktimer = engine->GetTime() + CRandomInt(0.9f, 1.1f);
+			m_slowthinktimer = engine->GetTime() + CRandomFloat(0.9f, 1.1f);
 
 		CalculatePing();
 	}
@@ -3483,18 +3511,12 @@ void Bot::Think(void)
 			pev->button |= IN_ATTACK;
 
 		extern ConVar ebot_chat;
-		extern ConVar ebot_random_join_quit;
-
-		if (ebot_random_join_quit.GetBool() && m_stayTime > 0.0f && m_stayTime < engine->GetTime())
-		{
-			Kick();
-			return;
-		}
 
 		if (ebot_chat.GetBool() && !RepliesToPlayer() && m_lastChatTime + 10.0f < engine->GetTime() && g_lastChatTime + 5.0f < engine->GetTime()) // bot chatting turned on?
 		{
 			m_lastChatTime = engine->GetTime();
-			if (ChanceOf(ebot_chat_percent.GetInt()) && !g_chatFactory[CHAT_DEAD].IsEmpty())
+			if (g_chatFactory.GetElementNumber() > CHAT_DEAD &&
+				ChanceOf(ebot_chat_percent.GetInt()) && !g_chatFactory[CHAT_DEAD].IsEmpty())
 			{
 				g_lastChatTime = engine->GetTime();
 
@@ -3551,7 +3573,7 @@ void Bot::Think(void)
 			if (m_buyingFinished && !(pev->maxspeed < 10.0f && GetCurrentTaskID() != TASK_PLANTBOMB && GetCurrentTaskID() != TASK_DEFUSEBOMB) && !ebot_stopbots.GetBool())
 				botMovement = true;
 
-			if (m_randomattacktimer < engine->GetTime() && !engine->IsFriendlyFireOn() && !HasHostage()) // simulate players with random knife attacks
+			if (!localNavigation && m_randomattacktimer < engine->GetTime() && !engine->IsFriendlyFireOn() && !HasHostage()) // simulate players with random knife attacks
 			{
 				if (m_isStuck && m_personality != PERSONALITY_CAREFUL)
 				{
@@ -3583,7 +3605,14 @@ void Bot::Think(void)
 
 	CheckMessageQueue(); // check for pending messages
 
-	if (botMovement && m_isAlive)
+	if (localNavigation)
+	{
+		if (botMovement && m_isAlive)
+			ThinkLocalNavigation();
+		else
+			m_localNavigation.moveDirection = nullvec;
+	}
+	else if (botMovement && m_isAlive)
 	{
 		BotAI();
 		MoveAction();
@@ -3599,7 +3628,7 @@ void Bot::SecondThink(void)
 	{
 		m_numFriendsLeft = GetNearbyFriendsNearPosition(pev->origin, 99999999.0f);
 
-		if (ebot_use_flare.GetBool() && !m_isReloading && !m_isZombieBot && GetGameMode() == MODE_ZP && FNullEnt(m_enemy) && !FNullEnt(m_lastEnemy))
+		if (!m_localNavigation.active && ebot_use_flare.GetBool() && !m_isReloading && !m_isZombieBot && GetGameMode() == MODE_ZP && FNullEnt(m_enemy) && !FNullEnt(m_lastEnemy))
 		{
 			if (pev->weapons & (1 << WEAPON_SMGRENADE) && ChanceOf(40))
 				PushTask(TASK_THROWFLARE, TASKPRI_THROWGRENADE, -1, CRandomFloat(0.6f, 0.9f), false);
@@ -3609,7 +3638,7 @@ void Bot::SecondThink(void)
 		if (ebot_force_flashlight.GetBool() && !m_isZombieBot && !(pev->effects & EF_DIMLIGHT))
 			pev->impulse = 100;
 
-		if (g_bombPlanted && m_team == TEAM_COUNTER && (pev->origin - g_waypoint->GetBombPosition()).GetLengthSquared() < SquaredF(768.0f) && !IsBombDefusing(g_waypoint->GetBombPosition()))
+		if (!m_localNavigation.active && g_bombPlanted && m_team == TEAM_COUNTER && (pev->origin - g_waypoint->GetBombPosition()).GetLengthSquared() < SquaredF(768.0f) && !IsBombDefusing(g_waypoint->GetBombPosition()))
 			ResetTasks();
 	}
 	else
@@ -3712,7 +3741,7 @@ void Bot::MoveAction(void)
 	}
 }
 
-void Bot::TaskNormal(int i, int destIndex, Vector src)
+void Bot::TaskNormal()
 {
 	m_aimFlags |= AIM_NAVPOINT;
 	const bool cwValid = IsValidWaypoint(m_currentWaypointIndex);
@@ -3740,8 +3769,11 @@ void Bot::TaskNormal(int i, int destIndex, Vector src)
 			if (cwValid && (m_waypoint.flags & WAYPOINT_CAMP || m_waypoint.flags & WAYPOINT_GOAL) && !g_bombPlanted && !HasHostage() && !m_isZombieBot && !m_isBomber && !m_isVIP && ChanceOf(m_personality == PERSONALITY_RUSHER ? 7 : m_personality == PERSONALITY_CAREFUL ? 35 : 15))
 			{
 				const int index = FindDefendWaypoint(m_waypoint.origin);
-				m_campposition = g_waypoint->GetPath(index)->origin;
-				PushTask(TASK_GOINGFORCAMP, TASKPRI_GOINGFORCAMP, index, ebot_camp_max.GetFloat(), false);
+				if (IsValidWaypoint(index))
+				{
+					m_campposition = g_waypoint->GetPath(index)->origin;
+					PushTask(TASK_GOINGFORCAMP, TASKPRI_GOINGFORCAMP, index, ebot_camp_max.GetFloat(), false);
+				}
 			}
 
 			if (m_team == TEAM_COUNTER)
@@ -3751,7 +3783,7 @@ void Bot::TaskNormal(int i, int destIndex, Vector src)
 					const int hostageWptIndex = FindHostage();
 					if (IsValidWaypoint(hostageWptIndex) && m_currentWaypointIndex != hostageWptIndex)
 						GetCurrentTask()->data = hostageWptIndex;
-					else // no hostage? search goal waypoints
+					else if (!g_waypoint->m_goalPoints.IsEmpty())
 					{
 						const int goalindex = g_waypoint->m_goalPoints.GetRandomElement();
 						if (IsValidWaypoint(goalindex))
@@ -3903,6 +3935,8 @@ void Bot::TaskNormal(int i, int destIndex, Vector src)
 					if (m_skill >= 80 || CRandomInt(0, 100) < m_skill)
 					{
 						int index = FindDefendWaypoint(m_waypoint.origin);
+						if (!IsValidWaypoint(index))
+							return;
 						m_campposition = g_waypoint->GetPath(index)->origin;
 						PushTask(TASK_GOINGFORCAMP, TASKPRI_GOINGFORCAMP, index, engine->GetTime() + ebot_camp_max.GetFloat(), true);
 						m_campButtons |= IN_DUCK;
@@ -3915,12 +3949,13 @@ void Bot::TaskNormal(int i, int destIndex, Vector src)
 						// and reached a Rescue Point?
 						if (m_waypoint.flags & WAYPOINT_RESCUE)
 						{
-							for (i = 0; i < Const_MaxHostages; i++)
+							for (int i = 0; i < Const_MaxHostages; i++)
 							{
 								if (FNullEnt(m_hostages[i]))
 									continue;
 
-								if (g_waypoint->GetPath(g_waypoint->FindNearest(GetEntityOrigin(m_hostages[i])))->flags & WAYPOINT_RESCUE)
+								const Path* rescue = g_waypoint->GetPath(g_waypoint->FindNearest(GetEntityOrigin(m_hostages[i])));
+								if (rescue != nullptr && (rescue->flags & WAYPOINT_RESCUE))
 									m_hostages[i] = nullptr;
 							}
 						}
@@ -3937,6 +3972,8 @@ void Bot::TaskNormal(int i, int destIndex, Vector src)
 						// request an help also
 						RadioMessage(Radio_NeedBackup);
 						int index = FindDefendWaypoint(pev->origin);
+						if (!IsValidWaypoint(index))
+							return;
 						m_campposition = g_waypoint->GetPath(index)->origin;
 						PushTask(TASK_GOINGFORCAMP, TASKPRI_GOINGFORCAMP, index, engine->GetTime() + ebot_camp_max.GetFloat(), true);
 					}
@@ -3949,6 +3986,8 @@ void Bot::TaskNormal(int i, int destIndex, Vector src)
 					{
 						m_timeCamping = engine->GetTime() + CRandomFloat(g_skillTab[m_skill / 20].campStartDelay, g_skillTab[m_skill / 20].campEndDelay);
 						int index = FindDefendWaypoint(m_waypoint.origin);
+						if (!IsValidWaypoint(index))
+							return;
 						m_campposition = g_waypoint->GetPath(index)->origin;
 						PushTask(TASK_GOINGFORCAMP, TASKPRI_GOINGFORCAMP, index, engine->GetTime() + ebot_camp_max.GetFloat(), true); // push camp task on to stack
 						m_campButtons |= IN_DUCK;
@@ -3962,6 +4001,7 @@ void Bot::TaskNormal(int i, int destIndex, Vector src)
 		m_moveSpeed = pev->maxspeed;
 
 		// did we already decide about a goal before?
+		int destIndex;
 		if (IsValidWaypoint(GetCurrentGoalID()) && !m_isBomber)
 			destIndex = GetCurrentGoalID();
 		else
@@ -3993,7 +4033,7 @@ void Bot::RunTask(void)
 	{
 		// normal task
 	case TASK_NORMAL:
-		TaskNormal(destIndex, i, src);
+		TaskNormal();
 		break;
 		// bot sprays messy logos all over the place...
 	case TASK_SPRAYLOGO:
@@ -4196,7 +4236,7 @@ void Bot::RunTask(void)
 	case TASK_FIGHTENEMY:
 		if (IsZombieMode() && !m_isZombieBot)
 		{
-			TaskNormal(i, destIndex, src);
+			TaskNormal();
 			return;
 		}
 
@@ -4308,7 +4348,12 @@ void Bot::RunTask(void)
 
 		if (m_campposition == nullvec || m_campposition == -1) // we cant...
 		{
-			m_campposition = g_waypoint->GetPath(g_waypoint->m_campPoints.GetRandomElement())->origin; // get random camping waypoint
+			auto& campPoints = g_waypoint->m_campPoints;
+			const Path* camp = campPoints.IsEmpty() ? nullptr : g_waypoint->GetPath(campPoints.GetRandomElement());
+			if (camp != nullptr)
+				m_campposition = camp->origin;
+			else
+				TaskComplete();
 			return;
 		}
 
@@ -4372,12 +4417,12 @@ void Bot::RunTask(void)
 			if (!FNullEnt(m_enemy) && m_currentWeapon != WEAPON_KNIFE && m_personality != PERSONALITY_RUSHER && pev->velocity.GetLengthSquared2D() <= 2.0f)
 			{
 				bool crouch = true;
-				if (m_currentWeapon != WEAPON_M3 ||
-					m_currentWeapon != WEAPON_XM1014 ||
-					m_currentWeapon != WEAPON_G3SG1 ||
-					m_currentWeapon != WEAPON_SCOUT ||
-					m_currentWeapon != WEAPON_AWP ||
-					m_currentWeapon != WEAPON_M249 ||
+				if (m_currentWeapon != WEAPON_M3 &&
+					m_currentWeapon != WEAPON_XM1014 &&
+					m_currentWeapon != WEAPON_G3SG1 &&
+					m_currentWeapon != WEAPON_SCOUT &&
+					m_currentWeapon != WEAPON_AWP &&
+					m_currentWeapon != WEAPON_M249 &&
 					m_currentWeapon != WEAPON_SG550)
 					crouch = false;
 
@@ -4433,13 +4478,14 @@ void Bot::RunTask(void)
 				Array <int> MeshWaypoints;
 				if (GetCurrentTaskTime() > engine->GetTime() + 60.0f)
 				{
-					for (int i = 0; i <= g_waypoint->m_hmMeshPoints.GetElementNumber(); i++)
+					for (int i = 0; i < g_waypoint->m_hmMeshPoints.GetElementNumber(); i++)
 					{
 						int index;
-						g_waypoint->m_hmMeshPoints.GetAt(i, index);
+						if (!g_waypoint->m_hmMeshPoints.GetAt(i, index))
+							continue;
 
 						const Path* pointer = g_waypoint->GetPath(index);
-						if (pointer->mesh == 0)
+						if (pointer == nullptr || pointer->mesh == 0)
 							continue;
 
 						if (zhPath->mesh != pointer->mesh)
@@ -4528,17 +4574,18 @@ void Bot::RunTask(void)
 					}
 				}
 
-				if (--numFoundPoints >= 0)
-					m_camp = g_waypoint->GetPath(foundPoints[CRandomInt(0, numFoundPoints)])->origin;
-				else
-					m_camp = g_waypoint->GetPath(GetCampAimingWaypoint())->origin;
+				const int aimIndex = numFoundPoints > 0
+					? foundPoints[CRandomInt(0, numFoundPoints - 1)] : GetCampAimingWaypoint();
+				if (IsValidWaypoint(aimIndex))
+					m_camp = g_waypoint->GetPath(aimIndex)->origin;
 			}
 			else
 			{
-				if (!FNullEnt(m_lastEnemy) && IsAlive(m_lastEnemy) && CRandomInt(1, 3) == 1 && IsVisible(m_lastEnemyOrigin, GetEntity()))
-					m_camp = g_waypoint->GetPath(g_waypoint->FindNearest(m_lastEnemyOrigin))->origin;
-				else
-					m_camp = g_waypoint->GetPath(GetCampAimingWaypoint())->origin;
+				const bool trackEnemy = !FNullEnt(m_lastEnemy) && IsAlive(m_lastEnemy) &&
+					CRandomInt(1, 3) == 1 && IsVisible(m_lastEnemyOrigin, GetEntity());
+				const int aimIndex = trackEnemy ? g_waypoint->FindNearest(m_lastEnemyOrigin) : GetCampAimingWaypoint();
+				if (IsValidWaypoint(aimIndex))
+					m_camp = g_waypoint->GetPath(aimIndex)->origin;
 			}
 		}
 
@@ -4715,6 +4762,8 @@ void Bot::RunTask(void)
 			DeleteSearchNodes();
 
 			int index = FindDefendWaypoint(pev->origin);
+			if (!IsValidWaypoint(index))
+				break;
 			float halfTimer = engine->GetTime() + ((engine->GetC4TimerTime() * 0.5f) + (engine->GetC4TimerTime() * 0.25f));
 
 			// push camp task on to stack
@@ -5037,7 +5086,7 @@ void Bot::RunTask(void)
 
 			while (!FNullEnt(ent = FIND_ENTITY_BY_CLASSNAME(ent, "grenade")))
 			{
-				if (ent->v.owner == GetEntity() && cstrcmp(STRING(ent->v.model) + 9, "hegrenade.mdl") == 0)
+				if (ent->v.owner == GetEntity() && cstrcmp(GetWorldModelName(ent), "hegrenade.mdl") == 0)
 				{
 					// set the correct velocity for the grenade
 					if (m_grenade != nullvec && m_grenade.GetLengthSquared() > SquaredF(100.0f))
@@ -5139,7 +5188,7 @@ void Bot::RunTask(void)
 			edict_t* ent = nullptr;
 			while (!FNullEnt(ent = FIND_ENTITY_BY_CLASSNAME(ent, "grenade")))
 			{
-				if (ent->v.owner == GetEntity() && cstrcmp(STRING(ent->v.model) + 9, "flashbang.mdl") == 0)
+				if (ent->v.owner == GetEntity() && cstrcmp(GetWorldModelName(ent), "flashbang.mdl") == 0)
 				{
 					// set the correct velocity for the grenade
 					if (m_grenade != nullvec && m_grenade.GetLengthSquared() > SquaredF(100.0f))
@@ -5231,7 +5280,7 @@ void Bot::RunTask(void)
 
 			while (!FNullEnt(ent = FIND_ENTITY_BY_CLASSNAME(ent, "grenade")))
 			{
-				if (ent->v.owner == GetEntity() && cstrcmp(STRING(ent->v.model) + 9, "smokegrenade.mdl") == 0)
+				if (ent->v.owner == GetEntity() && cstrcmp(GetWorldModelName(ent), "smokegrenade.mdl") == 0)
 				{
 					// set the correct velocity for the grenade
 					if (m_grenade != nullvec && m_grenade.GetLengthSquared() > SquaredF(100.0f))
@@ -5305,7 +5354,7 @@ void Bot::RunTask(void)
 
 			while (!FNullEnt(ent = FIND_ENTITY_BY_CLASSNAME(ent, "grenade")))
 			{
-				if (ent->v.owner == GetEntity() && cstrcmp(STRING(ent->v.model) + 9, "smokegrenade.mdl") == 0)
+				if (ent->v.owner == GetEntity() && cstrcmp(GetWorldModelName(ent), "smokegrenade.mdl") == 0)
 				{
 					// set the correct velocity for the grenade
 					if (m_grenade != nullvec && m_grenade.GetLengthSquared() > SquaredF(100.0f))
@@ -5562,7 +5611,7 @@ void Bot::RunTask(void)
 			{
 				for (i = 0; i < 7; i++)
 				{
-					if (cstrcmp(g_weaponSelect[i].modelName, STRING(m_pickupItem->v.model) + 9) == 0)
+					if (cstrcmp(g_weaponSelect[i].modelName, GetWorldModelName(m_pickupItem)) == 0)
 						break;
 				}
 
@@ -5781,7 +5830,7 @@ void Bot::DebugModeMsg(void)
 			index = m_currentWaypointIndex;
 			goal = GetCurrentTask()->data;
 
-			char taskName[80];
+			char taskName[80] = "Unknown";
 
 			switch (taskID)
 			{
@@ -5878,15 +5927,15 @@ void Bot::DebugModeMsg(void)
 			char enemyName[80], pickName[80];
 
 			if (IsAlive(m_enemy))
-				sprintf(enemyName, "[E]: %s", GetEntityName(m_enemy));
+			snprintf(enemyName, sizeof(enemyName), "[E]: %s", GetEntityName(m_enemy));
 			else if (IsAlive(m_moveTargetEntity))
-				sprintf(enemyName, "[MT]: %s", GetEntityName(m_moveTargetEntity));
+			snprintf(enemyName, sizeof(enemyName), "[MT]: %s", GetEntityName(m_moveTargetEntity));
 			else if (IsAlive(m_lastEnemy))
-				sprintf(enemyName, "[LE]: %s", GetEntityName(m_lastEnemy));
+			snprintf(enemyName, sizeof(enemyName), "[LE]: %s", GetEntityName(m_lastEnemy));
 			else
-				sprintf(enemyName, ": %s", GetEntityName(nullptr));
+			snprintf(enemyName, sizeof(enemyName), ": %s", GetEntityName(nullptr));
 
-			sprintf(pickName, "%s", GetEntityName(m_pickupItem));
+			snprintf(pickName, sizeof(pickName), "%s", GetEntityName(m_pickupItem));
 
 			WeaponSelect* selectTab = &g_weaponSelect[0];
 			char weaponCount = 0;
@@ -5939,7 +5988,7 @@ void Bot::DebugModeMsg(void)
 				}
 			}
 			else
-				sprintf(weaponName, selectTab->weaponName);
+				snprintf(weaponName, sizeof(weaponName), "%s", selectTab->weaponName);
 
 			char gamemodName[80];
 			switch (GetGameMode())
@@ -5973,9 +6022,11 @@ void Bot::DebugModeMsg(void)
 			}
 
 			const int client = ENTINDEX(GetEntity()) - 1;
+			if (client < 0 || client >= engine->GetMaxClients())
+				return;
 
 			char outputBuffer[512];
-			sprintf(outputBuffer, "\n\n\n\n\n\n\n Game Mode: %s"
+			snprintf(outputBuffer, sizeof(outputBuffer), "\n\n\n\n\n\n\n Game Mode: %s"
 				"\n [%s] \n Task: %s  AimFlags:%s \n"
 				"Weapon: %s  Clip: %d   Ammo: %d \n"
 				"Type: %s  Money: %d  Bot AI: %s \n"
@@ -6033,8 +6084,13 @@ void Bot::DebugModeMsg(void)
 		if (m_destOrigin != nullvec)
 			engine->DrawLine(g_hostEntity, pev->origin, m_destOrigin, Color(0, 0, 255, 255), 10, 0, 5, 1, LINE_SIMPLE);
 
-		for (size_t i = 0; i < m_navNode.Length() && i + 1 < m_navNode.Length(); ++i)
-			engine->DrawLine(g_hostEntity, g_waypoint->GetPath(m_navNode.At(i))->origin, g_waypoint->GetPath(m_navNode.At(i + 1))->origin, Color(255, 100, 55, 255), 15, 0, 8, 1, LINE_SIMPLE);
+		for (size_t i = 0; i + 1 < m_navNode.Length(); ++i)
+		{
+			const Path* from = g_waypoint->GetPath(m_navNode.At(i));
+			const Path* to = g_waypoint->GetPath(m_navNode.At(i + 1));
+			if (from != nullptr && to != nullptr)
+				engine->DrawLine(g_hostEntity, from->origin, to->origin, Color(255, 100, 55, 255), 15, 0, 8, 1, LINE_SIMPLE);
+		}
 
 		if (IsValidWaypoint(m_prevWptIndex))
 		{
@@ -6639,7 +6695,8 @@ void Bot::ChatMessage(int type, bool isTeamSay)
 {
 	extern ConVar ebot_chat;
 
-	if (g_chatFactory[type].IsEmpty() || !ebot_chat.GetBool())
+	if (!ebot_chat.GetBool() || type < 0 || type >= g_chatFactory.GetElementNumber() ||
+		g_chatFactory[type].IsEmpty())
 		return;
 
 	const char* pickedPhrase = g_chatFactory[type].GetRandomElement();
@@ -6714,6 +6771,8 @@ void Bot::TakeDamage(edict_t* inflictor, int /*damage*/, int /*armor*/, int bits
 		SelectBestWeapon();
 
 	m_lastDamageType = bits;
+	if (m_localNavigation.active)
+		return;
 
 	// remove some tasks
 	RemoveCertainTask(TASK_HIDE);
@@ -6756,9 +6815,17 @@ void Bot::TakeBlinded(Vector fade, int alpha)
 
 	m_maxViewDistance = CRandomFloat(10.0f, 20.0f);
 	m_blindTime = (engine->GetTime() + static_cast <float> (alpha - 200)) * 0.0625f;
+	if (m_localNavigation.active)
+	{
+		m_blindTime = AddTime(cclampf((alpha - 170) * 0.04f, 0.1f, 3.0f));
+		m_localNavigation.moveDirection = nullvec;
+		pev->button &= ~(IN_ATTACK | IN_ATTACK2);
+		return;
+	}
 
 	m_blindCampPoint = FindDefendWaypoint(pev->origin);
-	if ((g_waypoint->GetPath(m_blindCampPoint)->origin - pev->origin).GetLengthSquared() >= SquaredF(512.0f))
+	if (IsValidWaypoint(m_blindCampPoint) &&
+		(g_waypoint->GetPath(m_blindCampPoint)->origin - pev->origin).GetLengthSquared() >= SquaredF(512.0f))
 		m_blindCampPoint = -1;
 
 	if (IsValidWaypoint(m_blindCampPoint))
@@ -6972,23 +7039,23 @@ void Bot::MoveToVector(Vector to)
 	FindPath(m_currentWaypointIndex, g_waypoint->FindNearest(to));
 }
 
-// this function checks burst mode, and switch it depending distance to to enemy
-void Bot::CheckBurstMode(float distance)
+void Bot::CheckBurstMode(float distanceSquared)
 {
 	if (HasShield())
-		return; // no checking when shiled is active
+		return;
 
-	 // if current weapon is glock, disable burstmode on long distances, enable it else
-	if (m_currentWeapon == WEAPON_GLOCK18 && distance < 300.0f && m_weaponBurstMode == BURST_DISABLED)
-		pev->button |= IN_ATTACK2;
-	else if (m_currentWeapon == WEAPON_GLOCK18 && distance >= 30.0f && m_weaponBurstMode == BURST_ENABLED)
-		pev->button |= IN_ATTACK2;
-
-	// if current weapon is famas, disable burstmode on short distances, enable it else
-	if (m_currentWeapon == WEAPON_FAMAS && distance > 400.0f && m_weaponBurstMode == BURST_DISABLED)
-		pev->button |= IN_ATTACK2;
-	else if (m_currentWeapon == WEAPON_FAMAS && distance <= 400.0f && m_weaponBurstMode == BURST_ENABLED)
-		pev->button |= IN_ATTACK2;
+	if (m_currentWeapon == WEAPON_GLOCK18)
+	{
+		const bool shouldUseBurst = distanceSquared < SquaredF(300.0f);
+		if (shouldUseBurst != (m_glockBurstMode == BURST_ENABLED))
+			pev->button |= IN_ATTACK2;
+	}
+	else if (m_currentWeapon == WEAPON_FAMAS)
+	{
+		const bool shouldUseBurst = distanceSquared > SquaredF(400.0f);
+		if (shouldUseBurst != (m_famasBurstMode == BURST_ENABLED))
+			pev->button |= IN_ATTACK2;
+	}
 }
 
 void Bot::CheckSilencer(void)
@@ -7200,9 +7267,6 @@ void Bot::ReactOnSound(void)
 	if (!FNullEnt(m_enemy))
 		return;
 
-	if (g_clients[m_index].timeSoundLasting < engine->GetTime())
-		return;
-
 	edict_t* player = nullptr;
 
 	// focus to nearest sound
@@ -7211,7 +7275,7 @@ void Bot::ReactOnSound(void)
 	// loop through all enemy clients to check for hearable stuff
 	for (const auto& client : g_clients)
 	{
-		if (client.index < 0)
+		if (client.index < 0 || client.timeSoundLasting <= engine->GetTime())
 			continue;
 
 		if (FNullEnt(client.ent))

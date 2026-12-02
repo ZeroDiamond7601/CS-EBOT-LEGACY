@@ -25,13 +25,11 @@
 #ifndef GLOBALS_INCLUDED
 #define GLOBALS_INCLUDED
 
-extern float m_randomJoinTime;
 
 extern bool g_bombPlanted;
 extern bool g_bombSayString;
 extern bool g_roundEnded;
 extern bool g_waypointOn;
-extern bool g_waypointsChanged;
 extern bool g_autoWaypoint;
 extern bool g_botsCanPause;
 extern bool g_editNoclip;
@@ -40,7 +38,6 @@ extern bool g_isFakeCommand;
 extern bool g_leaderChoosen[2];
 extern bool g_analyzewaypoints;
 extern bool g_analyzeputrequirescrouch;
-extern bool g_expanded[Const_MaxWaypoints];
 extern bool g_sendMessage;
 extern bool g_isXash;
 
@@ -83,6 +80,7 @@ extern char g_fakeArgv[256];
 
 const int entityNum = 256;
 extern int g_entityId[entityNum];
+extern int g_entitySerial[entityNum];
 extern int g_entityTeam[entityNum];
 extern int g_entityAction[entityNum];
 extern int g_entityWpIndex[entityNum];

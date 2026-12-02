@@ -117,7 +117,7 @@ void Bot::ResetCheckEnemy()
 		if (g_entityId[i] == -1 || g_entityAction[i] != 1 || m_team == g_entityTeam[i])
 			continue;
 
-		entity = INDEXENT(g_entityId[i]);
+		entity = GetTrackedEntity(i);
 		if (FNullEnt(entity) || !IsAlive(entity) || entity->v.effects & EF_NODRAW || entity->v.takedamage == DAMAGE_NO)
 			continue;
 
@@ -254,7 +254,7 @@ bool Bot::LookupEnemy(void)
 				bool shortDistance = false;
 
 				const Path* path = g_waypoint->GetPath(m_currentWaypointIndex);
-				for (int j = 0; j < Const_MaxPathIndex; j++)
+				for (int j = 0; path != nullptr && IsValidWaypoint(targetWpIndex) && j < Const_MaxPathIndex; j++)
 				{
 					if (path->index[j] != targetWpIndex)
 						continue;
@@ -314,8 +314,8 @@ bool Bot::LookupEnemy(void)
 				while (srcIndex != destIndex && movePoint <= 3 && srcIndex >= 0 && destIndex >= 0)
 				{
 					path = g_waypoint->GetPath(srcIndex);
-					if (!IsValidWaypoint(srcIndex))
-						continue;
+					if (path == nullptr)
+						break;
 
 					movePoint++;
 					for (int j = 0; j < Const_MaxPathIndex; j++)
@@ -508,7 +508,7 @@ bool Bot::IsFriendInLineOfFire(float distance)
 				if (g_entityId[i] == -1 || g_entityAction[i] != 1)
 					continue;
 
-				if (g_entityId[i] == entityIndex)
+				if (g_entityId[i] == entityIndex && GetTrackedEntity(i) == tr.pHit)
 					return true;
 			}
 		}
@@ -608,7 +608,7 @@ bool Bot::IsShootableThruObstacle(edict_t* entity)
 	return false;
 }
 
-bool Bot::DoFirePause(float distance)//, FireDelay *fireDelay)
+bool Bot::DoFirePause(float distanceSquared)
 {
 	if (m_firePause > engine->GetTime())
 		return true;
@@ -622,7 +622,8 @@ bool Bot::DoFirePause(float distance)//, FireDelay *fireDelay)
 	const float angle = (cabsf(pev->punchangle.y) + cabsf(pev->punchangle.x)) * (Math::MATH_PI * 0.00277777777f);
 
 	// check if we need to compensate recoil
-	if (ctanf(angle) * (distance + (distance * 0.25f)) > g_skillTab[m_skill / 20].recoilAmount)
+	const float distance = csqrtf(distanceSquared);
+	if (ctanf(angle) * distance * 1.25f > g_skillTab[m_skill / 20].recoilAmount)
 	{
 		if (m_firePause < (engine->GetTime() - 0.4))
 			m_firePause = engine->GetTime() + CRandomFloat(0.4f, (0.4f + 1.2f * ((100 - m_skill)) * 0.01f));
@@ -680,7 +681,7 @@ void Bot::FireWeapon(void)
 		goto WeaponSelectEnd;
 
 	// loop through all the weapons until terminator is found...
-	while (selectTab[selectIndex].id)
+	for (; selectTab[selectIndex].id; ++selectIndex)
 	{
 		// is the bot carrying this weapon?
 		if (weapons & (1 << selectTab[selectIndex].id))
@@ -701,8 +702,6 @@ void Bot::FireWeapon(void)
 			else if ((m_ammoInClip[selectTab[selectIndex].id] > 0) && !IsWeaponBadInDistance(selectIndex, distance))
 				chosenWeaponIndex = selectIndex;
 		}
-
-		selectIndex++;
 	}
 
 	selectId = selectTab[chosenWeaponIndex].id;
@@ -713,7 +712,7 @@ void Bot::FireWeapon(void)
 		selectIndex = 0;
 
 		// loop through all the weapons until terminator is found...
-		while (selectTab[selectIndex].id)
+		for (; selectTab[selectIndex].id; ++selectIndex)
 		{
 			int id = selectTab[selectIndex].id;
 
@@ -724,7 +723,8 @@ void Bot::FireWeapon(void)
 				if (pev->waterlevel == 3 && g_weaponDefs[id].flags & ITEM_FLAG_NOFIREUNDERWATER)
 					continue;
 
-				if (g_weaponDefs[id].ammo1 != -1 && m_ammo[g_weaponDefs[id].ammo1] >= selectTab[selectIndex].minPrimaryAmmo)
+				const int ammo = g_weaponDefs[id].ammo1;
+				if (ammo >= 0 && ammo < MAX_AMMO_SLOTS && m_ammo[ammo] >= selectTab[selectIndex].minPrimaryAmmo)
 				{
 					// available ammo found, reload weapon
 					if (m_reloadState == RSTATE_NONE || m_reloadCheckTime > engine->GetTime() || GetCurrentTaskID() != TASK_ESCAPEFROMBOMB)
@@ -738,8 +738,6 @@ void Bot::FireWeapon(void)
 					return;
 				}
 			}
-
-			selectIndex++;
 		}
 
 		selectId = melee; // no available ammo, use knife!
@@ -825,7 +823,7 @@ WeaponSelectEnd:
 	}
 
 	// need to care for burst fire?
-	if (g_gameVersion == HALFLIFE || distance < 256.0f || m_blindTime > engine->GetTime())
+	if (g_gameVersion == HALFLIFE || distance < SquaredF(256.0f) || m_blindTime > engine->GetTime())
 	{
 		if (selectId == melee)
 			KnifeAttack();
@@ -1016,10 +1014,6 @@ bool Bot::IsWeaponBadInDistance(int weaponIndex, float distance)
 				return true;
 		}
 	}
-
-	// check is ammo available for secondary weapon
-	if (m_ammoInClip[g_weaponSelect[GetBestSecondaryWeaponCarried()].id] >= 1)
-		return false;
 
 	return false;
 }
@@ -1685,16 +1679,13 @@ void Bot::SelectBestWeapon(void)
 
 	WeaponSelect* selectTab = g_gameVersion == HALFLIFE ? &g_weaponSelectHL[0] : &g_weaponSelect[0];
 
-	int selectIndex = -1;
+	int selectIndex = 0;
 	int chosenWeaponIndex = -1;
 
-	while (selectTab[selectIndex].id)
+	for (; selectTab[selectIndex].id; ++selectIndex)
 	{
 		if (!(pev->weapons & (1 << selectTab[selectIndex].id)))
-		{
-			selectIndex++;
 			continue;
-		}
 
 		int id = selectTab[selectIndex].id;
 
@@ -1716,14 +1707,15 @@ void Bot::SelectBestWeapon(void)
 				else if (GetAmmoInClip() > 0)
 					ammoLeft = true;
 			}
-			else if (m_ammo[g_weaponDefs[id].ammo1] > 0)
-				ammoLeft = true;
+			else
+			{
+				const int ammo = g_weaponDefs[id].ammo1;
+				ammoLeft = ammo >= 0 && ammo < MAX_AMMO_SLOTS && m_ammo[ammo] > 0;
+			}
 
 			if (ammoLeft)
 				chosenWeaponIndex = selectIndex;
 		}
-
-		selectIndex++;
 	}
 
 	if (chosenWeaponIndex == -1)
@@ -1781,12 +1773,12 @@ int Bot::GetHighestWeapon(void)
 
 void Bot::SelectWeaponByName(const char* name)
 {
-	FakeClientCommand(GetEntity(), name);
+	FakeClientCommand(GetEntity(), "%s", name);
 }
 
 void Bot::SelectWeaponbyNumber(int num)
 {
-	FakeClientCommand(GetEntity(), g_weaponSelect[num].weaponName);
+	FakeClientCommand(GetEntity(), "%s", g_weaponSelect[num].weaponName);
 }
 
 void Bot::CommandTeam(void)
@@ -1910,7 +1902,7 @@ void Bot::CheckReload(void)
 		int weaponIndex = -1;
 		int maxClip = CheckMaxClip(weapons, &weaponIndex);
 
-		if (m_ammoInClip[weaponIndex] < maxClip * 0.8f && g_weaponDefs[weaponIndex].ammo1 != -1 && g_weaponDefs[weaponIndex].ammo1 < 32 && m_ammo[g_weaponDefs[weaponIndex].ammo1] > 0)
+		if (weaponIndex >= 0 && m_ammoInClip[weaponIndex] < maxClip * 0.8f && g_weaponDefs[weaponIndex].ammo1 >= 0 && g_weaponDefs[weaponIndex].ammo1 < MAX_AMMO_SLOTS && m_ammo[g_weaponDefs[weaponIndex].ammo1] > 0)
 		{
 			if (m_currentWeapon != weaponIndex)
 				SelectWeaponByName(g_weaponDefs[weaponIndex].className);

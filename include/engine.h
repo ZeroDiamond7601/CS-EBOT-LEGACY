@@ -1534,7 +1534,6 @@ inline void MESSAGE_BEGIN(int msg_dest, int msg_type, const float* pOrigin = nul
 #pragma warning(disable : 4201) // nameless struct/union
 #pragma warning(disable : 4514) // unreferenced inline function removed
 #pragma warning(disable : 4100) // unreferenced formal parameter
-#pragma warning(disable : 4715) // not all control paths return a value
 #pragma warning(disable : 4996) // function was declared deprecated
 */
 /* (dz): disable deprecation warnings concerning unsafe CRT functions */
@@ -2165,7 +2164,7 @@ inline BOOL FNullEnt(entvars_t* pev)
 }
 inline int FNullEnt(const edict_t* pent)
 {
-    return !pent || !(*g_engfuncs.pfnEntOffsetOfPEntity) (pent);
+    return !pent || g_engfuncs.pfnEntOffsetOfPEntity == nullptr || !(*g_engfuncs.pfnEntOffsetOfPEntity) (pent);
 }
 
 // Testing strings for nullity
@@ -2450,8 +2449,8 @@ enum PrintType
 
 enum ClientFlag
 {
-    CLIENT_ALIVE,
-    CLIENT_VALID
+    CLIENT_ALIVE = 1 << 0,
+    CLIENT_VALID = 1 << 1
 };
 
 enum ClientTeam
@@ -2464,44 +2463,50 @@ enum ClientTeam
 class ConVar
 {
 public:
-    cvar_t* m_eptr;
+    cvar_t* m_eptr{};
 
 public:
     ConVar(const char* name, const char* initval, VarType type = VARTYPE_NORMAL);
 
     inline bool GetBool(void)
     {
-        return m_eptr->value > 0.0f;
+        return GetFloat() > 0.0f;
     }
 
     inline int GetInt(void)
     {
-        return static_cast <int> (m_eptr->value);
+        const float value = GetFloat();
+        if (value >= static_cast<float>(INT_MAX))
+            return INT_MAX;
+        if (value <= static_cast<float>(INT_MIN))
+            return INT_MIN;
+        return value == value ? static_cast<int>(value) : 0;
     }
 
     inline int GetFlags(void)
     {
-        return m_eptr->flags;
+        return m_eptr != nullptr ? m_eptr->flags : 0;
     }
 
     inline float GetFloat(void)
     {
-        return m_eptr->value;
+        return m_eptr != nullptr ? m_eptr->value : 0.0f;
     }
 
     inline const char* GetString(void)
     {
-        return m_eptr->string;
+        return m_eptr != nullptr && m_eptr->string != nullptr ? m_eptr->string : "";
     }
 
     inline const char* GetName(void)
     {
-        return m_eptr->name;
+        return m_eptr != nullptr && m_eptr->name != nullptr ? m_eptr->name : "";
     }
 
     inline void SetFloat(float val)
     {
-        g_engfuncs.pfnCVarSetFloat(m_eptr->name, val);
+        if (m_eptr != nullptr && g_engfuncs.pfnCVarSetFloat != nullptr)
+            g_engfuncs.pfnCVarSetFloat(m_eptr->name, val);
     }
 
     inline void SetInt(int val)
@@ -2511,7 +2516,8 @@ public:
 
     inline void SetString(const char* val)
     {
-        g_engfuncs.pfnCVarSetString(m_eptr->name, val);
+        if (m_eptr != nullptr && val != nullptr && g_engfuncs.pfnCVarSetString != nullptr)
+            g_engfuncs.pfnCVarSetString(m_eptr->name, val);
     }
 };
 
@@ -2569,17 +2575,17 @@ public:
 public:
     inline bool IsPlayer(void) const
     {
-        return !!(m_ent->v.flags & (FL_FAKECLIENT | FL_CLIENT));
+        return m_ent != nullptr && !m_ent->free && (m_ent->v.flags & (FL_FAKECLIENT | FL_CLIENT)) != 0;
     }
 
     virtual inline bool IsBot(void) const
     {
-        return !!(m_ent->v.flags & FL_FAKECLIENT);
+        return m_ent != nullptr && !m_ent->free && (m_ent->v.flags & FL_FAKECLIENT) != 0;
     }
 
     inline bool IsValid(void) const
     {
-        if (m_ent == nullptr || g_engfuncs.pfnEntOffsetOfPEntity(m_ent) == 0 || m_ent->free || (m_ent->v.flags & FL_KILLME))
+        if (FNullEnt(m_ent) || m_ent->free || (m_ent->v.flags & FL_KILLME))
             return false;
 
         return true;
@@ -2587,12 +2593,13 @@ public:
 
     inline virtual bool IsAlive(void) const
     {
-        return m_ent->v.deadflag == DEAD_NO && m_ent->v.health > 0 && m_ent->v.movetype != MOVETYPE_NOCLIP;
+        return m_ent != nullptr && !m_ent->free && m_ent->v.deadflag == DEAD_NO &&
+            m_ent->v.health > 0 && m_ent->v.movetype != MOVETYPE_NOCLIP;
     }
 
     inline bool IsRendered(void) const
     {
-        return !!(m_ent->v.effects & EF_NODRAW);
+        return m_ent != nullptr && !m_ent->free && (m_ent->v.effects & EF_NODRAW) != 0;
     }
 
     inline String GetClassname(void) const
@@ -2781,7 +2788,7 @@ private:
 public:
     Client(void)
     {
-        m_flags = CLIENT_UNASSIGNED;
+        m_flags = 0;
         m_team = CLIENT_UNASSIGNED;
 
         m_ent = nullptr;
@@ -2856,8 +2863,10 @@ public:
         va_list ap;
 
         va_start(ap, format);
-        vsprintf(buffer, format, ap);
+        const int written = vsnprintf(buffer, sizeof(buffer) - 1, format, ap);
         va_end(ap);
+        if (written < 0)
+            return;
 
         int enginePrintType = 0;
 
@@ -2957,8 +2966,8 @@ private:
         class ConVar* self;
     } m_regVars[MAX_BOTVARS];
 
-    int m_regCount;
-    cvar_t* m_gameVars[GVAR_NUM];
+    int m_regCount{};
+    cvar_t* m_gameVars[GVAR_NUM]{};
 
 public:
     Engine* operator -> (void)
@@ -3006,7 +3015,7 @@ public:
 
     void PrintAllClients(PrintType printType, const char* format, ...);
 
-    const Entity& GetEntityByIndex(int index);
+    Entity GetEntityByIndex(int index);
 
     const Client& GetClientByIndex(int index);
 
@@ -3023,7 +3032,7 @@ private:
     Vector m_hitEndPos;
     Vector m_planeNormal;
 
-    float m_fraction;
+    float m_fraction{1.0f};
     Entity m_hit;
 
     Vector m_start;

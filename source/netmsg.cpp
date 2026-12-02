@@ -36,25 +36,38 @@ NetworkMsg::NetworkMsg(void)
 
 void NetworkMsg::HandleMessageIfRequired(const int messageType, const int requiredType)
 {
-    if (messageType == m_registerdMessages[requiredType])
+    if (messageType > 0 && messageType == m_registerdMessages[requiredType])
         SetMessage(requiredType);
 }
 
-void NetworkMsg::Execute(void* p)
+void NetworkMsg::Execute(FieldType field, int value, const char* text)
 {
-    if (m_message == NETMSG_UNDEFINED)
+    if (m_message == NETMSG_UNDEFINED || m_state >= 9)
         return; // no message or not for bot, return
+
+    const bool expectsString = (m_message == NETMSG_WLIST && m_state == 0) ||
+        (m_message == NETMSG_SHOWMENU && m_state == 3) ||
+        ((m_message == NETMSG_TEXTMSG || m_message == NETMSG_STATUSICON) && m_state == 1);
+    if ((expectsString && (field != FieldType::String || text == nullptr)) ||
+        (!expectsString && field != FieldType::Integer && !(m_message == NETMSG_DAMAGE && m_state >= 3)))
+    {
+        m_message = NETMSG_UNDEFINED;
+        return;
+    }
+
+    if (m_bot == nullptr && m_message != NETMSG_WLIST && m_message != NETMSG_DEATH &&
+        m_message != NETMSG_HLTV && m_message != NETMSG_TEXTMSG)
+        return;
 
    // some needed variables
     static uint8_t r, g, b;
     static uint8_t enabled;
 
     static int damageArmor, damageTaken, damageBits;
-    static int killerIndex, victimIndex, playerIndex;
+    static int victimIndex;
     static int index, numPlayers;
     static int state, id, clip;
 
-    static Vector damageOrigin;
     static WeaponProperty weaponProp;
 
     // now starts of netmessage execution
@@ -64,7 +77,7 @@ void NetworkMsg::Execute(void* p)
         // this message is sent when a VGUI menu is displayed.
         if (m_state == 0)
         {
-            switch (PTR_TO_INT(p))
+            switch (value)
             {
             case GMENU_TEAM:
                 m_bot->m_startAction = CMENU_TEAM;
@@ -81,11 +94,11 @@ void NetworkMsg::Execute(void* p)
     case NETMSG_SHOWMENU:
         // this message is sent when a text menu is displayed.
 
-        if (m_state < 3) // ignore first 3 fields of message
+        if (m_state != 3) // ignore first 3 fields of message
             break;
 
         {
-            const char* x = PTR_TO_STR(p);
+            const char* x = text;
             if (cstrcmp(x, "#Team_Select") == 0) // team select menu?
                 m_bot->m_startAction = CMENU_TEAM;
             else if (cstrcmp(x, "#Team_Select_Spect") == 0) // team select menu?
@@ -112,32 +125,38 @@ void NetworkMsg::Execute(void* p)
         switch (m_state)
         {
         case 0:
-            cstrcpy(weaponProp.className, PTR_TO_STR(p));
+        {
+            const char* name = text;
+            snprintf(weaponProp.className, sizeof(weaponProp.className), "%s", name ? name : "");
             break;
+        }
 
         case 1:
-            weaponProp.ammo1 = PTR_TO_INT(p); // ammo index 1
+            weaponProp.ammo1 = value; // ammo index 1
+            if (weaponProp.ammo1 < 0 || weaponProp.ammo1 >= MAX_AMMO_SLOTS)
+                weaponProp.ammo1 = -1;
             break;
 
         case 2:
-            weaponProp.ammo1Max = PTR_TO_INT(p); // max ammo 1
+            weaponProp.ammo1Max = value; // max ammo 1
             break;
 
         case 5:
-            weaponProp.slotID = PTR_TO_INT(p); // slot for this weapon
+            weaponProp.slotID = value; // slot for this weapon
             break;
 
         case 6:
-            weaponProp.position = PTR_TO_INT(p); // position in slot
+            weaponProp.position = value; // position in slot
             break;
 
         case 7:
-            weaponProp.id = PTR_TO_INT(p); // weapon ID
+            weaponProp.id = value; // weapon ID
             break;
 
         case 8:
-            weaponProp.flags = PTR_TO_INT(p); // flags for weapon (WTF???)
-            g_weaponDefs[weaponProp.id] = weaponProp; // store away this weapon with it's ammo information...
+            weaponProp.flags = value; // flags for weapon (WTF???)
+            if (weaponProp.id >= 0 && weaponProp.id < ARRAYSIZE_HLSDK(g_weaponDefs))
+                g_weaponDefs[weaponProp.id] = weaponProp;
             break;
         }
         break;
@@ -148,17 +167,17 @@ void NetworkMsg::Execute(void* p)
         switch (m_state)
         {
         case 0:
-            state = PTR_TO_INT(p); // state of the current weapon (WTF???)
+            state = value; // state of the current weapon (WTF???)
             break;
 
         case 1:
-            id = PTR_TO_INT(p); // weapon ID of current weapon
+            id = value; // weapon ID of current weapon
             break;
 
         case 2:
-            clip = PTR_TO_INT(p); // ammo currently in the clip for this weapon
+            clip = value; // ammo currently in the clip for this weapon
 
-            if (id <= 31)
+            if (m_bot != nullptr && id >= 0 && id < Const_MaxWeapons)
             {
                 if (state != 0)
                     m_bot->m_currentWeapon = id;
@@ -169,33 +188,15 @@ void NetworkMsg::Execute(void* p)
         break;
 
     case NETMSG_AMMOX:
-        // this message is sent whenever ammo amounts are adjusted (up or down). NOTE: Logging reveals that CS uses it very unreliable!
-
-        switch (m_state)
-        {
-        case 0:
-            index = PTR_TO_INT(p); // ammo index (for type of ammo)
-            break;
-
-        case 1:
-            m_bot->m_ammo[index] = PTR_TO_INT(p); // store it away
-            break;
-        }
-        break;
-
     case NETMSG_AMMOPICK:
-        // this message is sent when the bot picks up some ammo (AmmoX messages are also sent so this message is probably
-        // not really necessary except it allows the HUD to draw pictures of ammo that have been picked up.  The bots
-        // don't really need pictures since they don't have any eyes anyway.
-
         switch (m_state)
         {
         case 0:
-            index = PTR_TO_INT(p);
+            index = value;
             break;
-
         case 1:
-            m_bot->m_ammo[index] = PTR_TO_INT(p);
+            if (m_bot != nullptr && index >= 0 && index < MAX_AMMO_SLOTS)
+                m_bot->m_ammo[index] = value;
             break;
         }
         break;
@@ -205,15 +206,15 @@ void NetworkMsg::Execute(void* p)
         switch (m_state)
         {
         case 0:
-            damageArmor = PTR_TO_INT(p);
+            damageArmor = value;
             break;
 
         case 1:
-            damageTaken = PTR_TO_INT(p);
+            damageTaken = value;
             break;
 
         case 2:
-            damageBits = PTR_TO_INT(p);
+            damageBits = value;
 
             if (m_bot != nullptr && (damageArmor > 0 || damageTaken > 0))
                 m_bot->TakeDamage(m_bot->pev->dmg_inflictor, damageTaken, damageArmor, damageBits);
@@ -226,20 +227,20 @@ void NetworkMsg::Execute(void* p)
         // this message gets sent when the bots money amount changes
 
         if (m_state == 0)
-            m_bot->m_moneyAmount = PTR_TO_INT(p); // amount of money
+            m_bot->m_moneyAmount = value; // amount of money
         break;
 
     case NETMSG_STATUSICON:
         switch (m_state)
         {
         case 0:
-            enabled = PTR_TO_BYTE(p);
+            enabled = static_cast<uint8_t>(value);
             break;
 
         case 1:
             if (g_gameVersion != HALFLIFE)
             {
-                const char* x = PTR_TO_STR(p);
+                const char* x = text;
                 if (cstrcmp(x, "defuser") == 0)
                     m_bot->m_hasDefuser = (enabled != 0);
                 else if (cstrcmp(x, "buyzone") == 0)
@@ -261,14 +262,15 @@ void NetworkMsg::Execute(void* p)
         switch (m_state)
         {
         case 0:
-            killerIndex = PTR_TO_INT(p);
             break;
 
         case 1:
-            victimIndex = PTR_TO_INT(p);
+            victimIndex = value;
             break;
 
         case 2:
+            if (victimIndex <= 0 || victimIndex > engine->GetMaxClients())
+                break;
             edict_t * victim = INDEXENT(victimIndex);
             if (FNullEnt(victim) || !IsValidPlayer(victim))
                 break;
@@ -288,19 +290,19 @@ void NetworkMsg::Execute(void* p)
         switch (m_state)
         {
         case 3:
-            r = PTR_TO_BYTE(p);
+            r = static_cast<uint8_t>(value);
             break;
 
         case 4:
-            g = PTR_TO_BYTE(p);
+            g = static_cast<uint8_t>(value);
             break;
 
         case 5:
-            b = PTR_TO_BYTE(p);
+            b = static_cast<uint8_t>(value);
             break;
 
         case 6:
-            m_bot->TakeBlinded(Vector(r, g, b), PTR_TO_BYTE(p));
+            m_bot->TakeBlinded(Vector(r, g, b), static_cast<uint8_t>(value));
             break;
         }
         break;
@@ -309,11 +311,11 @@ void NetworkMsg::Execute(void* p)
         switch (m_state)
         {
         case 0:
-            numPlayers = PTR_TO_INT(p);
+            numPlayers = value;
             break;
 
         case 1:
-            if (numPlayers == 0 && PTR_TO_INT(p) == 0)
+            if (numPlayers == 0 && value == 0)
                 RoundInit();
             break;
         }
@@ -322,7 +324,7 @@ void NetworkMsg::Execute(void* p)
     case NETMSG_TEXTMSG:
         if (m_state == 1)
         {
-            const char* x = PTR_TO_STR(p);
+            const char* x = text;
             if (FStrEq(x, "#CTs_Win") ||
                 FStrEq(x, "#Bomb_Defused") ||
                 FStrEq(x, "#Terrorists_Win") ||
@@ -370,10 +372,20 @@ void NetworkMsg::Execute(void* p)
                     }
                 }
             }
-            else if (m_bot != nullptr && FStrEq(x, "#Switch_To_BurstFire"))
-                m_bot->m_weaponBurstMode = BURST_ENABLED;
-            else if (m_bot != nullptr && FStrEq(x, "#Switch_To_SemiAuto"))
-                m_bot->m_weaponBurstMode = BURST_DISABLED;
+            else if (m_bot != nullptr)
+            {
+                if (FStrEq(x, "#Switch_To_BurstFire"))
+                {
+                    if (m_bot->m_currentWeapon == WEAPON_GLOCK18)
+                        m_bot->m_glockBurstMode = BURST_ENABLED;
+                    else if (m_bot->m_currentWeapon == WEAPON_FAMAS)
+                        m_bot->m_famasBurstMode = BURST_ENABLED;
+                }
+                else if (FStrEq(x, "#Switch_To_SemiAuto"))
+                    m_bot->m_glockBurstMode = BURST_DISABLED;
+                else if (FStrEq(x, "#Switch_To_FullAuto"))
+                    m_bot->m_famasBurstMode = BURST_DISABLED;
+            }
         }
         break;
 
@@ -382,7 +394,7 @@ void NetworkMsg::Execute(void* p)
         {
             if (GetGameMode() == MODE_BASE)
             {
-                const int x = PTR_TO_INT(p);
+                const int x = value;
                 if (x > 0)
                     m_bot->m_hasProgressBar = true; // the progress bar on a hud
                 else if (x == 0)

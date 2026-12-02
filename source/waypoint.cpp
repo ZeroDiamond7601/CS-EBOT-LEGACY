@@ -23,11 +23,23 @@
 //
 
 #include <core.h>
+#include <cmath>
+#include <chrono>
+#include <cstring>
+#include <memory>
+#include <utility>
+#ifndef PLATFORM_WIN32
+#include <cerrno>
+#include <spawn.h>
+#include <signal.h>
+#include <sys/wait.h>
+
+extern char** environ;
+#endif
 
 ConVar ebot_analyze_distance("ebot_analyze_distance", "40");
 ConVar ebot_analyze_disable_fall_connections("ebot_analyze_disable_fall_connections", "0");
 ConVar ebot_analyze_max_jump_height("ebot_analyze_max_jump_height", "62");
-ConVar ebot_analyze_create_camp_waypoints("ebot_analyze_create_camp_waypoints", "1");
 ConVar ebot_use_old_analyzer("ebot_use_old_analyzer", "0");
 ConVar ebot_analyzer_min_fps("ebot_analyzer_min_fps", "30.0");
 ConVar ebot_analyze_auto_start("ebot_analyze_auto_start", "1");
@@ -41,21 +53,37 @@ ConVar ebot_waypoint_b("ebot_waypoint_b", "0");
 // this function initialize the waypoint structures..
 void Waypoint::Initialize(void)
 {
-    // have any waypoint path nodes been allocated yet?
-    if (m_waypointPaths)
-    {
-        for (auto& path : m_paths)
-        {
-            if (path == nullptr)
-                continue;
+    ClearGraph();
+    m_loadStatus = LoadStatus{};
+    m_analysisResult = "not run";
+}
 
-            delete path;
-            path = nullptr;
-        }
+void Waypoint::ClearGraph(void)
+{
+    CancelAnalysis();
+    for (auto& path : m_activePaths)
+    {
+        delete path;
+        path = nullptr;
     }
 
     g_numWaypoints = 0;
+    m_activeGraphSource = "none";
     m_lastWaypoint = nullvec;
+    m_cacheWaypointIndex = m_findWPIndex = m_facingAtIndex = m_lastJumpWaypoint = m_lastFallWaypoint = -1;
+    InitTypes();
+}
+
+void Waypoint::RefreshNavigation(void)
+{
+    if (m_paths != m_activePaths)
+        return;
+
+    if (g_analyzewaypoints)
+        CancelAnalysis();
+    m_activeGraphSource = g_numWaypoints > 0 ? "edited in memory" : "none";
+    InitTypes();
+    g_botManager->InvalidateWaypointRoutes();
 }
 
 void SetFlags(const char* className, const int index, const int flag, bool checkEffect = false)
@@ -139,249 +167,283 @@ void CreateWaypoint(Vector Next, float range)
     if (IsValidWaypoint(endindex))
         return;
 
-    const Vector targetOrigin = g_waypoint->GetPath(g_waypoint->FindNearestInCircle(TargetPosition, 256.0f))->origin;
+    const int parent = g_waypoint->FindNearestInCircle(TargetPosition, 256.0f);
+    if (!IsValidWaypoint(parent))
+        return;
+
+    const Vector targetOrigin = g_waypoint->GetPath(parent)->origin;
     g_analyzeputrequirescrouch = CheckCrouchRequirement(TargetPosition);
     if (g_waypoint->IsNodeReachable(targetOrigin, TargetPosition))
         g_waypoint->Add(isBreakable ? 1 : -1, g_analyzeputrequirescrouch ? Vector(TargetPosition.x, TargetPosition.y, (TargetPosition.z - 18.0f)) : TargetPosition);
 }
 
-void AnalyzeThread(void)
+void Waypoint::SetAnalysisWorkspace(bool active)
 {
-    if (!ebot_use_old_analyzer.GetBool())
+    m_paths = active ? m_analysisPaths : m_activePaths;
+    std::swap(g_numWaypoints, m_analysisCount);
+    std::swap(m_lastWaypoint, m_analysisLastWaypoint);
+}
+
+void Waypoint::CancelAnalysis(void)
+{
+    if (g_analyzewaypoints)
+        m_analysisResult = "canceled";
+    for (auto& path : m_analysisPaths)
     {
-        if (!FNullEnt(g_hostEntity))
+        delete path;
+        path = nullptr;
+    }
+    m_analysisCount = 0;
+    g_analyzewaypoints = false;
+}
+
+bool Waypoint::StartAnalysis(bool seed)
+{
+    if (g_analyzewaypoints)
+        return false;
+
+    for (int i = 0; i < g_numWaypoints; ++i)
+    {
+        m_analysisPaths[i] = new(std::nothrow) Path(*m_paths[i]);
+        if (m_analysisPaths[i] == nullptr)
         {
-            char message[] =
-                "+-----------------------------------------------+\n"
-                " Analyzing the map for walkable places \n"
-                "+-----------------------------------------------+\n";
-
-            HudMessage(g_hostEntity, true, Color(100, 100, 255), message);
-        }
-        else if (!IsDedicatedServer())
-            return;
-
-        static float magicTimer;
-        float range;
-        Vector WayVec, Next;
-        int i, dir;
-        for (i = 0; i < g_numWaypoints; i++)
-        {
-            if (g_expanded[i])
-                continue;
-
-            if (magicTimer > engine->GetTime())
-                return;
-
-            if ((ebot_analyzer_min_fps.GetFloat() + g_pGlobals->frametime) < 1.0f / g_pGlobals->frametime)
-                magicTimer = engine->GetTime() + g_pGlobals->frametime * 0.066f;
-
-            WayVec = g_waypoint->GetPath(i)->origin;
-            range = ebot_analyze_distance.GetFloat();
-            for (dir = 1; dir < 8; dir++)
-            {
-                switch (dir)
-                {
-                case 1:
-                    Next.x = WayVec.x + range;
-                    Next.y = WayVec.y;
-                    Next.z = WayVec.z;
-                    break;
-                case 2:
-                    Next.x = WayVec.x - range;
-                    Next.y = WayVec.y;
-                    Next.z = WayVec.z;
-                    break;
-                case 3:
-                    Next.x = WayVec.x;
-                    Next.y = WayVec.y + range;
-                    Next.z = WayVec.z;
-                    break;
-                case 4:
-                    Next.x = WayVec.x;
-                    Next.y = WayVec.y - range;
-                    Next.z = WayVec.z;
-                    break;
-                case 5:
-                    Next.x = WayVec.x + range;
-                    Next.y = WayVec.y;
-                    Next.z = WayVec.z + 128.0f;
-                    break;
-                case 6:
-                    Next.x = WayVec.x - range;
-                    Next.y = WayVec.y;
-                    Next.z = WayVec.z + 128.0f;
-                    break;
-                case 7:
-                    Next.x = WayVec.x;
-                    Next.y = WayVec.y + range;
-                    Next.z = WayVec.z + 128.0f;
-                    break;
-                case 8:
-                    Next.x = WayVec.x;
-                    Next.y = WayVec.y - range;
-                    Next.z = WayVec.z + 128.0f;
-                    break;
-                }
-                CreateWaypoint(Next, range);
-            }
-
-            g_expanded[i] = true;
-        }
-
-        if (magicTimer + 2.0f < engine->GetTime())
-        {
-            g_analyzewaypoints = false;
-            g_waypointOn = false;
-            g_editNoclip = false;
-            g_hostEntity->v.movetype = MOVETYPE_WALK;
-            g_waypoint->AnalyzeDeleteUselessWaypoints();
-            SetGoals();
-            g_waypoint->Save();
-            g_waypoint->Load();
-            ServerCommand("exec addons/ebot/ebot.cfg");
-            ServerCommand("ebot wp mdl off");
+            CancelAnalysis();
+            m_analysisResult = "failed to allocate workspace";
+            AddLogEntry(LOG_ERROR, "Could not allocate waypoint analysis workspace");
+            return false;
         }
     }
-    else
+
+    m_analysisCount = g_numWaypoints;
+    m_analysisLastWaypoint = m_lastWaypoint;
+    m_analysisNode = 0;
+    m_analysisDirection = 0;
+    m_analysisLegacy = ebot_use_old_analyzer.GetBool();
+    if (seed)
     {
-        int i;
-        for (i = 0; i < g_numWaypoints; i++)
-        {
-            const Vector WayVec = g_waypoint->GetPath(i)->origin;
-            const float ran = ebot_analyze_distance.GetFloat();
-
-            Vector Start;
-            Start.x = WayVec.x + CRandomFloat(((-ran) - 5.0f), (ran + 5.0f));
-            Start.y = WayVec.y + CRandomFloat(((-ran) - 5.0f), (ran + 5.0f));
-            Start.z = WayVec.z + CRandomFloat(1, ran);
-
-            CreateWaypoint(Start, ran);
-        }
+        SetAnalysisWorkspace(true);
+        CreateBasic();
+        SetAnalysisWorkspace(false);
     }
+
+    g_analyzewaypoints = m_analysisCount > 0;
+    m_analysisResult = g_analyzewaypoints ? "running" : "no seed waypoints";
+    return g_analyzewaypoints;
+}
+
+static float AnalysisSpacing()
+{
+    const float configured = ebot_analyze_distance.GetFloat();
+    return std::isfinite(configured) && configured > 0.0f ? cminf(configured, 128.0f) : 40.0f;
 }
 
 void Waypoint::Analyze(void)
 {
-    if (g_numWaypoints <= 0)
+    if (!g_analyzewaypoints)
         return;
 
-    AnalyzeThread();
+    if (FNullEnt(g_hostEntity) && !IsDedicatedServer())
+        return;
+
+    constexpr int normalProbes = 4;
+    const float minimumFps = ebot_analyzer_min_fps.GetFloat();
+    const int probeLimit = minimumFps > 0.0f && g_pGlobals->frametime > 1.0f / minimumFps ? 1 : normalProbes;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
+    const float range = AnalysisSpacing();
+    const Vector offsets[] = {
+        Vector(range, 0, 0), Vector(-range, 0, 0), Vector(0, range, 0), Vector(0, -range, 0),
+        Vector(range, 0, 128), Vector(-range, 0, 128), Vector(0, range, 128), Vector(0, -range, 128)
+    };
+
+    SetAnalysisWorkspace(true);
+    for (int probes = 0; probes < probeLimit && m_analysisNode < g_numWaypoints; ++probes)
+    {
+        const Vector origin = m_paths[m_analysisNode]->origin;
+        if (m_analysisLegacy)
+        {
+            CreateWaypoint(origin + Vector(CRandomFloat(-range - 5.0f, range + 5.0f),
+                CRandomFloat(-range - 5.0f, range + 5.0f), CRandomFloat(1.0f, cmaxf(1.0f, range))), range);
+            ++m_analysisNode;
+        }
+        else
+        {
+            CreateWaypoint(origin + offsets[m_analysisDirection], range);
+            if (++m_analysisDirection == ARRAYSIZE_HLSDK(offsets))
+            {
+                m_analysisDirection = 0;
+                ++m_analysisNode;
+            }
+        }
+
+        if (std::chrono::steady_clock::now() >= deadline)
+            break;
+    }
+    g_analyzeputrequirescrouch = false;
+    SetAnalysisWorkspace(false);
+
+    if (m_analysisNode >= m_analysisCount)
+    {
+        if (m_analysisLegacy)
+            m_analysisNode = 0; // The legacy analyzer runs until explicitly stopped.
+        else
+            FinishAnalysis();
+    }
+}
+
+void Waypoint::FinishAnalysis(void)
+{
+    if (!g_analyzewaypoints)
+        return;
+
+    SetAnalysisWorkspace(true);
+    AnalyzeDeleteUselessWaypoints();
+    SetGoals();
+    const bool saved = g_numWaypoints > 0 && Save();
+    SetAnalysisWorkspace(false);
+
+    if (saved)
+    {
+        for (int i = 0; i < Const_MaxWaypoints; ++i)
+            std::swap(m_activePaths[i], m_analysisPaths[i]);
+        g_numWaypoints = m_analysisCount;
+    }
+
+    CancelAnalysis();
+    if (saved)
+    {
+        m_cacheWaypointIndex = m_findWPIndex = m_facingAtIndex = m_lastJumpWaypoint = m_lastFallWaypoint = -1;
+        RefreshNavigation();
+        m_analysisResult = "published";
+        m_activeGraphSource = "analyzer";
+        ServerPrint("Waypoint analysis finished. Installed %d nodes.", g_numWaypoints);
+    }
+    else
+    {
+        m_analysisResult = "finished without publishing a graph";
+        ServerPrint("Waypoint analysis produced no usable file. Keeping the active graph.");
+    }
+
+    g_waypointOn = false;
+    g_editNoclip = false;
+    if (!FNullEnt(g_hostEntity))
+    {
+        g_hostEntity->v.movetype = MOVETYPE_WALK;
+        ServerCommand("ebot wp mdl off");
+    }
 }
 
 void Waypoint::AnalyzeDeleteUselessWaypoints(void)
 {
-    int connections;
-    int i, j, k;
-
-    for (i = 0; i < g_numWaypoints; i++)
+    bool connected[Const_MaxWaypoints]{};
+    int remap[Const_MaxWaypoints];
+    const int previousCount = g_numWaypoints;
+    for (int i = 0; i < previousCount; ++i)
     {
-        if (m_paths[i] == nullptr)
+        Path* path = m_paths[i];
+        if (path == nullptr)
             continue;
 
-        connections = 0;
-
-        for (j = 0; j < Const_MaxPathIndex; j++)
+        for (int slot = 0; slot < Const_MaxPathIndex; ++slot)
         {
-            if (m_paths[i]->index[j] != -1)
+            const int destination = path->index[slot];
+            if (destination == i || GetPath(destination) == nullptr)
             {
-                if (m_paths[i]->index[j] > g_numWaypoints)
-                    DeleteByIndex(i);
-
-                connections++;
-                break;
+                path->index[slot] = -1;
+                path->connectionFlags[slot] = 0;
             }
-        }
-
-        if (connections == 0)
-        {
-            if (!IsConnected(i))
-                DeleteByIndex(i);
-        }
-
-        for (k = 0; k < Const_MaxPathIndex; k++)
-        {
-            if (m_paths[i]->index[k] != -1)
+            else
             {
-                if (m_paths[i]->index[k] >= g_numWaypoints || m_paths[i]->index[k] < -1)
-                    DeleteByIndex(i);
-                else if (m_paths[i]->index[k] == i)
-                    DeleteByIndex(i);
+                connected[i] = true;
+                connected[destination] = true;
             }
         }
     }
 
-    CenterPrint("Waypoints are saved!");
+    int count = 0;
+    for (int i = 0; i < previousCount; ++i)
+    {
+        remap[i] = -1;
+        if (connected[i])
+        {
+            remap[i] = count;
+            m_paths[count++] = m_paths[i];
+        }
+        else
+            delete m_paths[i];
+    }
+    for (int i = count; i < previousCount; ++i)
+        m_paths[i] = nullptr;
+    g_numWaypoints = count;
+
+    for (int i = 0; i < count; ++i)
+    {
+        for (int16& destination : m_paths[i]->index)
+        {
+            if (destination >= 0)
+                destination = static_cast<int16>(remap[destination]);
+        }
+    }
+
+    RefreshNavigation();
 }
 
 void Waypoint::AddPath(const int addIndex, const int pathIndex, const int type)
 {
-    if (!IsValidWaypoint(addIndex) || !IsValidWaypoint(pathIndex) || addIndex == pathIndex)
+    Path* path = GetPath(addIndex);
+    const Path* destination = GetPath(pathIndex);
+    if (path == nullptr || destination == nullptr || addIndex == pathIndex)
         return;
 
-    Path* path = m_paths[addIndex];
-    if (path == nullptr)
+    int slot = -1;
+    int farthest = -1;
+    float farthestDistance = (path->origin - destination->origin).GetLengthSquared();
+    for (int i = 0; i < Const_MaxPathIndex; ++i)
+    {
+        const int index = path->index[i];
+        if (index == pathIndex)
+            return;
+
+        const Path* other = GetPath(index);
+        if (other == nullptr)
+        {
+            if (slot < 0)
+                slot = i;
+            continue;
+        }
+
+        const float distance = (path->origin - other->origin).GetLengthSquared();
+        if (distance > farthestDistance)
+        {
+            farthestDistance = distance;
+            farthest = i;
+        }
+    }
+
+    if (slot < 0)
+        slot = farthest;
+    if (slot < 0)
         return;
 
-    // don't allow paths get connected twice
-    int i;
-    for (i = 0; i < Const_MaxPathIndex; i++)
+    const uint16 previousFlags = path->connectionFlags[slot];
+    path->index[slot] = static_cast<int16>(pathIndex);
+    path->connectionFlags[slot] = type == 1 ? PATHFLAG_JUMP : type == 2 ? PATHFLAG_DOUBLE : 0;
+
+    uint16 linkFlags = 0;
+    for (const uint16 flags : path->connectionFlags)
+        linkFlags |= flags;
+
+    if (linkFlags & PATHFLAG_JUMP)
     {
-        if (path->index[i] == pathIndex)
-            return;
+        path->flags |= WAYPOINT_JUMP;
+        path->radius = 0;
     }
+    else if (previousFlags & PATHFLAG_JUMP)
+        path->flags &= ~WAYPOINT_JUMP;
 
-    // check for free space in the connection indices
-    for (i = 0; i < Const_MaxPathIndex; i++)
-    {
-        if (path->index[i] == -1)
-        {
-            path->index[i] = static_cast<int16>(pathIndex);
-            if (type == 1)
-            {
-                path->connectionFlags[i] |= PATHFLAG_JUMP;
-                path->flags |= WAYPOINT_JUMP;
-                path->radius = 0.0f;
-            }
-            else if (type == 2)
-            {
-                path->connectionFlags[i] |= PATHFLAG_DOUBLE;
-                path->flags |= WAYPOINT_DJUMP;
-            }
-
-            return;
-        }
-    }
-
-    // there wasn't any free space. try exchanging it with a long-distance path
-    float maxDistance = FLT_MAX;
-    int slotID = -1;
-
-    for (i = 0; i < Const_MaxPathIndex; i++)
-    {
-        const float distance = (path->origin - m_paths[path->index[i]]->origin).GetLengthSquared();
-        if (distance > maxDistance)
-        {
-            maxDistance = distance;
-            slotID = i;
-        }
-    }
-
-    if (slotID != -1)
-    {
-        path->index[slotID] = static_cast<int16>(pathIndex);
-        if (type == 1)
-        {
-            path->connectionFlags[slotID] |= PATHFLAG_JUMP;
-            path->flags |= WAYPOINT_JUMP;
-            path->radius = 0.0f;
-        }
-        else if (type == 2)
-        {
-            path->connectionFlags[slotID] |= PATHFLAG_DOUBLE;
-            path->flags |= WAYPOINT_DJUMP;
-        }
-    }
+    if (linkFlags & PATHFLAG_DOUBLE)
+        path->flags |= WAYPOINT_DJUMP;
+    else if (previousFlags & PATHFLAG_DOUBLE)
+        path->flags &= ~WAYPOINT_DJUMP;
 }
 
 // find the farest node to that origin, and return the index to this node
@@ -439,9 +501,7 @@ void Waypoint::ChangeZBCampPoint(Vector origin)
         for (int i = m_zmHmPoints.GetElementNumber(); i >= 0; i--)
         {
             int wpIndex;
-            m_zmHmPoints.GetAt(i, wpIndex);
-
-            if (IsValidWaypoint(wpIndex))
+            if (m_zmHmPoints.GetAt(i, wpIndex) && IsValidWaypoint(wpIndex))
             {
                 if (point[0] == -1)
                     point[0] = wpIndex;
@@ -471,7 +531,7 @@ bool Waypoint::IsZBCampPoint(const int pointID, const bool checkMesh)
     if (g_waypoint->m_zmHmPoints.IsEmpty())
         return false;
 
-    for (int i = 0; i <= m_zmHmPoints.GetElementNumber(); i++)
+    for (int i = 0; i < m_zmHmPoints.GetElementNumber(); i++)
     {
         int wpIndex;
         m_zmHmPoints.GetAt(i, wpIndex);
@@ -482,12 +542,10 @@ bool Waypoint::IsZBCampPoint(const int pointID, const bool checkMesh)
 
     if (checkMesh && !g_waypoint->m_hmMeshPoints.IsEmpty())
     {
-        for (int i = 0; i <= m_hmMeshPoints.GetElementNumber(); i++)
+        for (int i = 0; i < m_hmMeshPoints.GetElementNumber(); i++)
         {
             int wpIndex;
-            m_hmMeshPoints.GetAt(i, wpIndex);
-
-            if (pointID == wpIndex)
+            if (m_hmMeshPoints.GetAt(i, wpIndex) && pointID == wpIndex)
                 return true;
         }
     }
@@ -497,6 +555,8 @@ bool Waypoint::IsZBCampPoint(const int pointID, const bool checkMesh)
 
 int Waypoint::FindNearest(Vector origin, float minDistance, int flags, edict_t* entity, int* findWaypointPoint, int mode)
 {
+    if (findWaypointPoint != nullptr && findWaypointPoint != (int*)-2)
+        *findWaypointPoint = -1;
     float squaredMinDistance = SquaredF(minDistance);
     const int checkPoint = 20;
     float wpDistance[checkPoint];
@@ -531,18 +591,15 @@ int Waypoint::FindNearest(Vector origin, float minDistance, int flags, edict_t* 
             if (distance > wpDistance[y])
                 continue;
 
-            for (z = checkPoint - 1; z > y; z--)
+            for (z = checkPoint - 1; z > y; --z)
             {
-                if (z == checkPoint - 1 || wpIndex[z] == -1)
-                    continue;
-
-                wpIndex[z + 1] = wpIndex[z];
-                wpDistance[z + 1] = wpDistance[z];
+                wpIndex[z] = wpIndex[z - 1];
+                wpDistance[z] = wpDistance[z - 1];
             }
 
             wpIndex[y] = i;
             wpDistance[y] = distance;
-            y = checkPoint + 5;
+            break;
         }
     }
 
@@ -568,18 +625,15 @@ int Waypoint::FindNearest(Vector origin, float minDistance, int flags, edict_t* 
                 if (distance > cdWPDistance[y])
                     continue;
 
-                for (z = checkPoint - 1; z >= y; z--)
+                for (z = checkPoint - 1; z > y; --z)
                 {
-                    if (z == checkPoint - 1 || cdWPIndex[z] == -1)
-                        continue;
-
-                    cdWPIndex[z + 1] = cdWPIndex[z];
-                    cdWPDistance[z + 1] = cdWPDistance[z];
+                    cdWPIndex[z] = cdWPIndex[z - 1];
+                    cdWPDistance[z] = cdWPDistance[z - 1];
                 }
 
                 cdWPIndex[y] = wpIndex[i];
                 cdWPDistance[y] = distance;
-                y = checkPoint + 5;
+                break;
             }
         }
 
@@ -756,11 +810,6 @@ void Waypoint::Add(int flags, Vector waypointOrigin)
         newOrigin = GetEntityOrigin(g_hostEntity);
     }
 
-    if (g_botManager->GetBotsNum() > 0)
-        g_botManager->RemoveAll();
-
-    g_waypointsChanged = true;
-
     switch (flags)
     {
     case 9:
@@ -833,26 +882,18 @@ void Waypoint::Add(int flags, Vector waypointOrigin)
         m_lastJumpWaypoint = index;
     else if (flags == 10)
     {
-        AddPath(m_lastJumpWaypoint, index);
-
-        for (i = 0; i < Const_MaxPathIndex; i++)
-        {
-            if (m_paths[m_lastJumpWaypoint]->index[i] == index)
-            {
-                m_paths[m_lastJumpWaypoint]->connectionFlags[i] |= PATHFLAG_JUMP;
-                break;
-            }
-        }
+        AddPath(m_lastJumpWaypoint, index, 1);
 
         CalculateWayzone(index);
+        RefreshNavigation();
         return;
     }
 
     // disable autocheck if we're analyzing
-    if ((!FNullEnt(g_hostEntity) && g_hostEntity->v.flags & FL_DUCKING && g_analyzewaypoints == false) || g_analyzeputrequirescrouch == true)
+    if ((m_paths == m_activePaths && !FNullEnt(g_hostEntity) && (g_hostEntity->v.flags & FL_DUCKING)) || g_analyzeputrequirescrouch)
         path->flags |= WAYPOINT_CROUCH;  // set a crouch waypoint
 
-    if (!FNullEnt(g_hostEntity) && g_hostEntity->v.movetype == MOVETYPE_FLY && g_analyzewaypoints == false)
+    if (m_paths == m_activePaths && !FNullEnt(g_hostEntity) && g_hostEntity->v.movetype == MOVETYPE_FLY)
         path->flags |= WAYPOINT_LADDER;
     else if (m_isOnLadder)
         path->flags |= WAYPOINT_LADDER;
@@ -923,10 +964,15 @@ void Waypoint::Add(int flags, Vector waypointOrigin)
              // Other ladder waypoints should connect to this
             if (m_paths[i]->flags & WAYPOINT_LADDER)
             {
+                if (cabsf(newOrigin.x - m_paths[i]->origin.x) >= 64.0f ||
+                    cabsf(newOrigin.y - m_paths[i]->origin.y) >= 64.0f ||
+                    cabsf(newOrigin.z - m_paths[i]->origin.z) >= g_autoPathDistance)
+                    continue;
+
                 // check if the waypoint is reachable from the new one
                 TraceLine(newOrigin, m_paths[i]->origin, true, g_hostEntity, &tr);
 
-                if (tr.flFraction == 1.0f && cabsf(newOrigin.x - m_paths[i]->origin.x) < 64 && cabsf(newOrigin.y - m_paths[i]->origin.y) < 64 && cabsf(newOrigin.z - m_paths[i]->origin.z) < g_autoPathDistance)
+                if (tr.flFraction == 1.0f)
                 {
                     AddPath(index, i);
                     AddPath(i, index);
@@ -942,211 +988,137 @@ void Waypoint::Add(int flags, Vector waypointOrigin)
                     minDistance = distance;
                 }
 
-                if (IsNodeReachable(newOrigin, m_paths[destIndex]->origin))
-                    AddPath(index, destIndex);
             }
         }
 
         if (IsValidWaypoint(destIndex))
         {
-            if (g_analyzewaypoints == true)
-            {
+            if (IsNodeReachable(newOrigin, m_paths[destIndex]->origin))
                 AddPath(index, destIndex);
-                AddPath(destIndex, index);
-            }
-            else
-            {
-                // check if the waypoint is reachable from the new one (one-way)
-                if (IsNodeReachable(newOrigin, m_paths[destIndex]->origin))
-                    AddPath(index, destIndex);
 
-                // check if the new one is reachable from the waypoint (other way)
-                if (IsNodeReachable(m_paths[destIndex]->origin, newOrigin))
-                    AddPath(destIndex, index);
+            if (IsNodeReachable(m_paths[destIndex]->origin, newOrigin))
+                AddPath(destIndex, index);
+        }
+    }
+    else if (m_paths == m_analysisPaths)
+    {
+        // Limit the number of neighbors that require engine traces for one probe.
+        constexpr int neighborLimit = Const_MaxPathIndex * 2;
+        int neighbors[neighborLimit];
+        float distances[neighborLimit];
+        int count = 0;
+        const float range = AnalysisSpacing() * 2.0f;
+        const float maxDistance = SquaredF(range);
+        for (i = 0; i < g_numWaypoints; ++i)
+        {
+            if (i == index || m_paths[i] == nullptr)
+                continue;
+
+            const float candidateDistance = (m_paths[i]->origin - newOrigin).GetLengthSquared();
+            if (candidateDistance >= maxDistance ||
+                (count == neighborLimit && candidateDistance >= distances[count - 1]))
+                continue;
+
+            int slot = cmin(count, neighborLimit - 1);
+            while (slot > 0 && candidateDistance < distances[slot - 1])
+            {
+                distances[slot] = distances[slot - 1];
+                neighbors[slot] = neighbors[slot - 1];
+                --slot;
             }
+            distances[slot] = candidateDistance;
+            neighbors[slot] = i;
+            count = cmin(count + 1, neighborLimit);
+        }
+
+        const bool allowDrops = !ebot_analyze_disable_fall_connections.GetBool();
+        for (int slot = 0; slot < count; ++slot)
+        {
+            const int otherIndex = neighbors[slot];
+            const Path& other = *m_paths[otherIndex];
+            const bool walkOut = IsNodeReachable(newOrigin, other.origin);
+            const bool walkIn = IsNodeReachable(other.origin, newOrigin);
+            if ((other.flags & WAYPOINT_LADDER) &&
+                (walkOut || IsNodeReachableWithJump(newOrigin, other.origin, 0)))
+            {
+                AddPath(index, otherIndex);
+                AddPath(otherIndex, index);
+                continue;
+            }
+
+            if (walkOut && (walkIn || (allowDrops && newOrigin.z > other.origin.z)))
+                AddPath(index, otherIndex);
+            else if (!walkOut && IsNodeReachableWithJump(newOrigin, other.origin, other.flags))
+                AddPath(index, otherIndex, 1);
+
+            if (walkIn && (walkOut || (allowDrops && other.origin.z > newOrigin.z)))
+                AddPath(otherIndex, index);
+            else if (!walkIn && IsNodeReachableWithJump(other.origin, newOrigin, path->flags))
+                AddPath(otherIndex, index, 1);
         }
     }
     else
     {
-        const float addDist = ebot_analyze_distance.GetFloat() * 2.0f;
-
-        // calculate all the paths to this new waypoint
-        for (i = 0; i < g_numWaypoints; i++)
+        for (int other = 0; other < g_numWaypoints; ++other)
         {
-            if (i == index)
-                continue; // skip the waypoint that was just added
-
-            if (m_paths[i] == nullptr)
+            if (other == index || m_paths[other] == nullptr)
                 continue;
 
-            if (g_analyzewaypoints == true) // if we're analyzing, be careful (we dont want path errors)
-            {
-                const float pathDist = (m_paths[i]->origin - newOrigin).GetLength();
-                if (pathDist < addDist)
-                {
-                    if (g_waypoint->GetPath(i)->flags & WAYPOINT_LADDER && (IsNodeReachable(newOrigin, m_paths[i]->origin) || IsNodeReachableWithJump(newOrigin, m_paths[i]->origin, 0)))
-                    {
-                        AddPath(index, i);
-                        AddPath(i, index);
-                    }
+            if (IsNodeReachable(newOrigin, m_paths[other]->origin))
+                AddPath(index, other);
 
-                    if (!IsNodeReachable(newOrigin, m_paths[i]->origin) && IsNodeReachableWithJump(newOrigin, m_paths[i]->origin, m_paths[i]->flags))
-                        AddPath(index, i, 1);
-
-                    if (!IsNodeReachable(m_paths[i]->origin, newOrigin) && IsNodeReachableWithJump(m_paths[i]->origin, newOrigin, m_paths[index]->flags))
-                        AddPath(i, index, 1);
-
-                    if (IsNodeReachable(newOrigin, m_paths[i]->origin) && IsNodeReachable(m_paths[i]->origin, newOrigin))
-                    {
-                        AddPath(index, i);
-                        AddPath(i, index);
-                    }
-                    else if (ebot_analyze_disable_fall_connections.GetInt() == 0)
-                    {
-                        if (IsNodeReachable(newOrigin, m_paths[i]->origin) && newOrigin.z > m_paths[i]->origin.z)
-                            AddPath(index, i);
-
-                        if (IsNodeReachable(m_paths[i]->origin, newOrigin) && newOrigin.z < m_paths[i]->origin.z)
-                            AddPath(i, index);
-                    }
-                }
-            }
-            else
-            {
-                // check if the waypoint is reachable from the new one (one-way)
-                if (IsNodeReachable(newOrigin, m_paths[i]->origin))
-                    AddPath(index, i);
-
-                // check if the new one is reachable from the waypoint (other way)
-                if (IsNodeReachable(m_paths[i]->origin, newOrigin))
-                    AddPath(i, index);
-            }
+            if (IsNodeReachable(m_paths[other]->origin, newOrigin))
+                AddPath(other, index);
         }
     }
 
-    PlaySound(g_hostEntity, "weapons/xbow_hit1.wav");
     CalculateWayzone(index); // calculate the wayzone of this waypoint
+    if (m_paths == m_activePaths)
+        PlaySound(g_hostEntity, "weapons/xbow_hit1.wav");
+    RefreshNavigation();
 }
 
 void Waypoint::Delete(void)
 {
-    g_waypointsChanged = true;
-
-    if (g_numWaypoints < 1)
-        return;
-
-    if (g_botManager->GetBotsNum() > 0)
-        g_botManager->RemoveAll();
-
-    const int index = FindNearest(GetEntityOrigin(g_hostEntity), 75.0f);
-    if (!IsValidWaypoint(index))
-        return;
-
-    if (m_paths[index] == nullptr)
-        return;
-
-    Path* path = nullptr;
-
-    int i, j;
-    for (i = 0; i < g_numWaypoints; i++) // delete all references to Node
-    {
-        path = m_paths[i];
-        if (path == nullptr)
-            continue;
-
-        for (j = 0; j < Const_MaxPathIndex; j++)
-        {
-            if (path->index[j] == index)
-            {
-                path->index[j] = -1;  // unassign this path
-                path->connectionFlags[j] = 0;
-            }
-        }
-    }
-
-    for (i = 0; i < g_numWaypoints; i++)
-    {
-        path = m_paths[i];
-        if (path == nullptr)
-            continue;
-
-        for (j = 0; j < Const_MaxPathIndex; j++)
-        {
-            if (path->index[j] > index)
-                path->index[j]--;
-        }
-    }
-
-    // free deleted node
-    delete m_paths[index];
-    m_paths[index] = nullptr;
-
-    // Rotate Path Array down
-    for (i = index; i < g_numWaypoints - 1; i++)
-        m_paths[i] = m_paths[i + 1];
-
-    g_numWaypoints--;
-    m_waypointDisplayTime[index] = 0;
-
-    PlaySound(g_hostEntity, "weapons/mine_activate.wav");
+    if (!FNullEnt(g_hostEntity))
+        DeleteByIndex(FindNearest(GetEntityOrigin(g_hostEntity), 75.0f));
 }
 
 void Waypoint::DeleteByIndex(const int index)
 {
-    g_waypointsChanged = true;
-
-    if (g_numWaypoints < 1)
+    if (index < 0 || g_numWaypoints > Const_MaxWaypoints || !IsValidWaypoint(index))
         return;
 
-    if (g_botManager->GetBotsNum() > 0)
-        g_botManager->RemoveAll();
-
-    if (!IsValidWaypoint(index))
-        return;
-
-    Path* path = nullptr;
-
-    int i, j;
-    for (i = 0; i < g_numWaypoints; i++) // delete all references to Node
+    for (int i = 0; i < g_numWaypoints; ++i)
     {
-        path = m_paths[i];
+        Path* path = m_paths[i];
         if (path == nullptr)
             continue;
 
-        for (j = 0; j < Const_MaxPathIndex; j++)
+        for (int j = 0; j < Const_MaxPathIndex; ++j)
         {
             if (path->index[j] == index)
             {
-                path->index[j] = -1;  // unassign this path
+                path->index[j] = -1;
                 path->connectionFlags[j] = 0;
             }
+            else if (path->index[j] > index)
+                --path->index[j];
         }
     }
 
-    for (i = 0; i < g_numWaypoints; i++)
-    {
-        path = m_paths[i];
-        if (path == nullptr)
-            continue;
-
-        for (j = 0; j < Const_MaxPathIndex; j++)
-        {
-            if (path->index[j] > index)
-                path->index[j]--;
-        }
-    }
-
-    // free deleted node
     delete m_paths[index];
-    m_paths[index] = nullptr;
-
-    // Rotate Path Array down
-    for (i = index; i < g_numWaypoints - 1; i++)
+    for (int i = index; i < g_numWaypoints - 1; ++i)
+    {
         m_paths[i] = m_paths[i + 1];
+        m_waypointDisplayTime[i] = m_waypointDisplayTime[i + 1];
+    }
 
-    g_numWaypoints--;
-    m_waypointDisplayTime[index] = 0;
-
+    --g_numWaypoints;
+    m_paths[g_numWaypoints] = nullptr;
+    m_waypointDisplayTime[g_numWaypoints] = 0;
+    m_cacheWaypointIndex = m_findWPIndex = m_facingAtIndex = m_lastJumpWaypoint = m_lastFallWaypoint = -1;
+    RefreshNavigation();
     PlaySound(g_hostEntity, "weapons/mine_activate.wav");
 }
 
@@ -1160,6 +1132,7 @@ void Waypoint::DeleteFlags(void)
         return;
 
     m_paths[index]->flags = 0;
+    RefreshNavigation();
     PlaySound(g_hostEntity, "common/wpn_hudon.wav");
 }
 
@@ -1186,6 +1159,7 @@ void Waypoint::ToggleFlags(const int toggleFlag)
         m_paths[index]->flags |= toggleFlag;
     }
 
+    RefreshNavigation();
     // play "done" sound...
     PlaySound(g_hostEntity, "common/wpn_hudon.wav");
 }
@@ -1213,13 +1187,14 @@ void Waypoint::SetRadius(const int radius)
         return;
 
     m_paths[index]->radius = static_cast<uint8_t>(radius);
+    RefreshNavigation();
     PlaySound(g_hostEntity, "common/wpn_hudon.wav");
 }
 
 // this function checks if waypoint A has a connection to waypoint B
 bool Waypoint::IsConnected(const int pointA, const int16 pointB)
 {
-    if (pointA == -1 || pointB == -1)
+    if (!IsValidWaypoint(pointA) || !IsValidWaypoint(pointB))
         return false;
 
     if (m_paths[pointA] == nullptr)
@@ -1335,7 +1310,7 @@ void Waypoint::CreatePath(char dir)
     }
 
     PlaySound(g_hostEntity, "common/wpn_hudon.wav");
-    g_waypointsChanged = true;
+    RefreshNavigation();
 }
 
 void Waypoint::TeleportWaypoint(void)
@@ -1381,11 +1356,10 @@ void Waypoint::DeletePath(void)
 
         if (m_paths[nodeFrom]->index[index] == nodeTo)
         {
-            g_waypointsChanged = true;
-
             m_paths[nodeFrom]->index[index] = -1; // unassign this path
             m_paths[nodeFrom]->connectionFlags[index] = 0;
 
+            RefreshNavigation();
             PlaySound(g_hostEntity, "weapons/mine_activate.wav");
             return;
         }
@@ -1403,11 +1377,10 @@ void Waypoint::DeletePath(void)
 
         if (m_paths[nodeFrom]->index[index] == nodeTo)
         {
-            g_waypointsChanged = true;
-
             m_paths[nodeFrom]->index[index] = -1; // unassign this path
             m_paths[nodeFrom]->connectionFlags[index] = 0;
 
+            RefreshNavigation();
             PlaySound(g_hostEntity, "weapons/mine_activate.wav");
             return;
         }
@@ -1591,232 +1564,601 @@ void Waypoint::InitTypes()
     }
 }
 
-bool Waypoint::Download(void)
+static bool IsWaypointFilenameComponent(const char* name)
 {
-#ifdef PLATFORM_WIN32
-    // could be missing or corrupted? then avoid crash...
-    const HMODULE hUrlMon = LoadLibrary("urlmon.dll");
-    if (hUrlMon != nullptr)
+    if (IsNullString(name) || name[0] == '.' || name[0] == ' ')
+        return false;
+
+    const size_t length = cstrlen(name);
+    if (name[length - 1] == '.' || name[length - 1] == ' ')
+        return false;
+
+    for (const char* next = name; *next != '\0'; ++next)
     {
-        ServerPrint("UrlMon found on the machine");
-
-        typedef HRESULT(WINAPI* URLDownloadToFileFn)(LPUNKNOWN, LPCSTR, LPCSTR, DWORD, LPBINDSTATUSCALLBACK);
-        const URLDownloadToFileFn pURLDownloadToFile = reinterpret_cast<URLDownloadToFileFn>(GetProcAddress(hUrlMon, "URLDownloadToFileA"));
-
-        if (pURLDownloadToFile != nullptr)
-        {
-            ServerPrint("UrlMon loaded successfully");
-            if (SUCCEEDED(pURLDownloadToFile(nullptr, FormatBuffer("%s/%s.ewp", ebot_download_waypoints_from.GetString(), GetMapName()), (char*)CheckSubfolderFile(), 0, nullptr)))
-            {
-                ServerPrint("UrlMon downloaded successfully");
-                FreeLibrary(hUrlMon);
-                return true;
-            }
-        }
-        else
-            ServerPrint("Error: Could not find URLDownloadToFileA in UrlMon, UrlMon is courrupted!\n");
-
-        if (FreeLibrary(hUrlMon))
-            ServerPrint("UrlMon unloaded successfully");
-        else
-            ServerPrint("Cannot able to unload UrlMon!");
+        const auto byte = static_cast<unsigned char>(*next);
+        if (byte < 32 || byte == 127 || std::strchr("/\\:*?\"<>|", *next) != nullptr)
+            return false;
     }
-    else
-        ServerPrint("Error: Could not load UrlMon, could be missing or courrupted\n");
-#else
-    // check if wget is installed
-    if (system("which wget") == 0)
+    return true;
+}
+
+static String WaypointFilePath(const char* extension, bool forWriting = false)
+{
+    const char* mod = GetModName();
+    const char* map = GetMapName();
+    if (!IsWaypointFilenameComponent(mod) || !IsWaypointFilenameComponent(map))
+        return "";
+
+    char directory[512];
+    const int directoryLength = snprintf(directory, sizeof(directory), "%s/addons/ebot/waypoints", mod);
+    if (directoryLength < 0 || static_cast<size_t>(directoryLength) >= sizeof(directory))
+        return "";
+
+    char path[1024];
+    const int length = snprintf(path, sizeof(path), "%s/%s.%s", directory, map, extension);
+    if (length < 0 || static_cast<size_t>(length) >= sizeof(path))
+        return "";
+
+    if (forWriting)
+        CreatePath(directory);
+    return path;
+}
+
+static bool DownloadWaypoint(const char* destination)
+{
+    char url[512];
+    const int length = snprintf(url, sizeof(url), "%s/%s.ewp",
+        ebot_download_waypoints_from.GetString(), GetMapName());
+    if (length < 0 || static_cast<size_t>(length) >= sizeof(url))
     {
-        // wget is installed
-        char downloadURL[512];
-        snprintf(downloadURL, sizeof(downloadURL), "%s/%s.ewp", ebot_download_waypoints_from.GetString(), GetMapName());
+        ServerPrint("Waypoint download URL is too long");
+        return false;
+    }
 
-        const char* filepath = FormatBuffer("%s/%s.ewp", GetWaypointDir(), GetMapName());
+#ifdef PLATFORM_WIN32
+    const HMODULE library = LoadLibrary("urlmon.dll");
+    if (library == nullptr)
+    {
+        ServerPrint("Waypoint downloads require urlmon.dll");
+        return false;
+    }
 
-        char command[512];
-        snprintf(command, sizeof(command), "wget -O %s %s", filepath, downloadURL);
-        printf("Executing wget command: %s", command);
-        const int result = system(command);
+    typedef HRESULT(WINAPI* DownloadFile)(LPUNKNOWN, LPCSTR, LPCSTR, DWORD, LPBINDSTATUSCALLBACK);
+    const auto download = reinterpret_cast<DownloadFile>(GetProcAddress(library, "URLDownloadToFileA"));
+    const bool success = download != nullptr && SUCCEEDED(download(nullptr, url, destination, 0, nullptr));
+    FreeLibrary(library);
+    return success;
+#else
+    char program[] = "wget";
+    char output[] = "-O";
+    char retries[] = "--tries=1";
+    char timeout[] = "--timeout=5";
+    char endOptions[] = "--";
+    char* arguments[] = {program, retries, timeout, output, const_cast<char*>(destination), endOptions, url, nullptr};
+    pid_t child;
+    const int error = posix_spawnp(&child, program, nullptr, nullptr, arguments, environ);
+    if (error != 0)
+    {
+        ServerPrint("Could not start wget for waypoint download (error %d)", error);
+        return false;
+    }
 
-        if (result == 0)
+    timespec start{};
+    const bool timed = clock_gettime(CLOCK_MONOTONIC, &start) == 0;
+    int status{};
+    for (;;)
+    {
+        const pid_t result = waitpid(child, &status, timed ? WNOHANG : 0);
+        if (result == child)
+            return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        if (result < 0 && errno != EINTR)
+            return false;
+        if (!timed)
+            continue;
+        timespec now{};
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 ||
+            (now.tv_sec - start.tv_sec > 5) ||
+            (now.tv_sec - start.tv_sec == 5 && now.tv_nsec >= start.tv_nsec))
         {
-            ServerPrint("WGET Download successful");
-            return true;
-        }
-        else
-        {
-            ServerPrint("Error: wget command failed with code %d", result);
+            kill(child, SIGKILL);
+            while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+            ServerPrint("Waypoint download exceeded its 5-second limit");
             return false;
         }
+        usleep(25000);
     }
-    else
-        ServerPrint("Error: Neither curl nor wget is available");
 #endif
-    return false;
+}
+
+static bool ReadLegacyWaypoint(File& file, int version, Path& path)
+{
+    if (version == 125)
+    {
+        PathOLD2 old{};
+        if (file.Read(&old, sizeof(old)) != 1)
+            return false;
+
+        path.origin = old.origin;
+        path.flags = static_cast<uint32>(cmax(0, old.flags));
+        path.radius = static_cast<uint8_t>(cclamp(old.radius, 0, 255));
+        path.mesh = static_cast<uint8_t>(cclamp(old.mesh, 0, 255));
+        path.gravity = old.gravity;
+        cmemcpy(path.index, old.index, sizeof(path.index));
+        cmemcpy(path.connectionFlags, old.connectionFlags, sizeof(path.connectionFlags));
+        return true;
+    }
+
+    PathOLD old{};
+    if (file.Read(&old, sizeof(old)) != 1 ||
+        !std::isfinite(old.radius) || !std::isfinite(old.campStartX))
+        return false;
+
+    path.origin = old.origin;
+    path.flags = static_cast<uint32>(cmax(0, old.flags));
+    path.radius = static_cast<uint8_t>(cclampf(old.radius, 0.0f, 255.0f));
+    path.mesh = static_cast<uint8_t>(cclampf(old.campStartX, 0.0f, 255.0f));
+    path.gravity = old.campStartY;
+    cmemcpy(path.index, old.index, sizeof(path.index));
+    cmemcpy(path.connectionFlags, old.connectionFlags, sizeof(path.connectionFlags));
+    return true;
+}
+
+static const char* ValidateWaypoint(const Path& path, int index, int count)
+{
+    if (!std::isfinite(path.origin.x) || !std::isfinite(path.origin.y) ||
+        !std::isfinite(path.origin.z) || !std::isfinite(path.gravity))
+        return "non-finite waypoint coordinates or gravity";
+
+    for (const int destination : path.index)
+    {
+        if (destination < -1 || destination >= count || destination == index)
+            return "invalid waypoint connection";
+    }
+    return nullptr;
+}
+
+// Version 127 uses the same waypoint records in an LZSS stream.
+static bool ReadCompressedWaypoints(File& file, Path* paths, int count)
+{
+    static_assert(sizeof(Path) == 56, "Version 127 waypoint records must be 56 bytes");
+    constexpr int windowSize = 4096;
+    constexpr int windowMask = windowSize - 1;
+    constexpr int initialPosition = windowSize - 18;
+    uint8_t window[windowSize]{};
+    bool initialized[windowSize]{};
+    for (int i = 0; i < initialPosition; ++i)
+    {
+        window[i] = ' ';
+        initialized[i] = true;
+    }
+
+    auto* output = reinterpret_cast<uint8_t*>(paths);
+    const int outputSize = count * sizeof(Path);
+    int written = 0;
+    int next = initialPosition;
+    const auto append = [&](uint8_t byte)
+    {
+        output[written++] = byte;
+        window[next] = byte;
+        initialized[next] = true;
+        next = (next + 1) & windowMask;
+    };
+
+    while (written < outputSize)
+    {
+        const int control = file.GetCharacter();
+        if (control == EOF)
+            return false;
+
+        for (int bit = 0; bit < 8 && written < outputSize; ++bit)
+        {
+            const int low = file.GetCharacter();
+            if (low == EOF)
+                return false;
+
+            if (control & (1 << bit))
+            {
+                append(static_cast<uint8_t>(low));
+                continue;
+            }
+
+            const int packed = file.GetCharacter();
+            if (packed == EOF)
+                return false;
+
+            const int length = (packed & 0x0f) + 3;
+            if (length > outputSize - written)
+                return false;
+
+            int source = low | ((packed & 0xf0) << 4);
+            for (int i = 0; i < length; ++i)
+            {
+                if (!initialized[source])
+                    return false;
+                append(window[source]);
+                source = (source + 1) & windowMask;
+            }
+        }
+    }
+
+    return file.GetCharacter() == EOF;
+}
+
+static const char* ReadWaypointGraph(File& file, WaypointHeader& header, std::unique_ptr<Path>* nodes,
+    bool* headerRead = nullptr)
+{
+    if (file.Read(&header, sizeof(header)) != 1)
+        return "incomplete header";
+    if (headerRead != nullptr)
+        *headerRead = true;
+
+    constexpr int compressedVersion = 127;
+    constexpr char compressedSignature[] = "EBOTWP!";
+    const bool ebotSignature = cstrncmp(header.header, FH_WAYPOINT_NEW, sizeof(FH_WAYPOINT_NEW)) == 0;
+    const bool compressed = header.fileVersion == compressedVersion &&
+        (ebotSignature || cstrncmp(header.header, compressedSignature, sizeof(compressedSignature)) == 0);
+
+    int recordSize = sizeof(Path);
+    if (ebotSignature && header.fileVersion == 125)
+        recordSize = sizeof(PathOLD2);
+    else if (cstrncmp(header.header, FH_WAYPOINT, sizeof(FH_WAYPOINT)) == 0 && header.fileVersion == 7)
+        recordSize = sizeof(PathOLD);
+    else if (!compressed && !(ebotSignature && header.fileVersion == FV_WAYPOINT))
+        return ebotSignature ? "unsupported eBot waypoint format" : "unrecognized waypoint format";
+
+    if (header.pointNumber <= 0 || header.pointNumber > Const_MaxWaypoints)
+        return "invalid waypoint count";
+
+    const int expectedSize = sizeof(header) + header.pointNumber * recordSize;
+    if (!compressed && file.GetSize() != expectedSize)
+        return "file size does not match waypoint count and format";
+
+    std::unique_ptr<Path[]> decoded;
+    if (compressed)
+    {
+        decoded.reset(new(std::nothrow) Path[header.pointNumber]{});
+        if (!decoded)
+            return "could not allocate compressed waypoints";
+        if (!ReadCompressedWaypoints(file, decoded.get(), header.pointNumber))
+            return "invalid compressed waypoint data or node count";
+    }
+
+    for (int i = 0; i < header.pointNumber; ++i)
+    {
+        nodes[i].reset(new(std::nothrow) Path{});
+        if (!nodes[i])
+            return "could not allocate waypoint";
+
+        Path& path = *nodes[i];
+        if (compressed)
+            path = decoded[i];
+        else if (header.fileVersion == FV_WAYPOINT ? file.Read(&path, recordSize) != 1 :
+            !ReadLegacyWaypoint(file, header.fileVersion, path))
+            return "could not read waypoint record";
+
+        const char* error = ValidateWaypoint(path, i, header.pointNumber);
+        if (error != nullptr)
+            return error;
+    }
+
+    return nullptr;
 }
 
 bool Waypoint::Load(void)
 {
-    int i;
+    const String fileName = CheckSubfolderFile();
+    m_loadStatus = LoadStatus{};
+    m_loadStatus.attempted = true;
+    m_loadStatus.resolvedPath = fileName;
+    m_loadStatus.downloadEnabled = ebot_download_waypoints.GetBool();
+    m_loadStatus.autoAnalyzeEnabled = ebot_analyze_auto_start.GetBool();
 
-    File fp(CheckSubfolderFile(), "rb");
-    if (fp.IsValid())
+    if (fileName.IsEmpty())
     {
-        WaypointHeader header;
-        fp.Read(&header, sizeof(header));
-
-        Initialize();
-
-        if (header.fileVersion >= FV_WAYPOINT)
-        {
-            g_numWaypoints = header.pointNumber;
-
-            for (i = 0; i < g_numWaypoints; i++)
-            {
-                m_paths[i] = new(std::nothrow) Path;
-                if (m_paths[i] == nullptr)
-                    continue;
-
-                fp.Read(m_paths[i], sizeof(Path));
-            }
-        }
-        else if (header.fileVersion == 125)
-        {
-            g_numWaypoints = header.pointNumber;
-            PathOLD2* paths[g_numWaypoints];
-
-            for (i = 0; i < g_numWaypoints; i++)
-            {
-                paths[i] = new(std::nothrow) PathOLD2;
-                if (paths[i] == nullptr)
-                    continue;
-
-                fp.Read(paths[i], sizeof(PathOLD2));
-
-                m_paths[i] = new(std::nothrow) Path;
-                if (m_paths[i] == nullptr)
-                    continue;
-
-                m_paths[i]->origin = paths[i]->origin;
-                m_paths[i]->radius = static_cast<uint8_t>(cclamp(paths[i]->radius, 0, 255));
-                m_paths[i]->flags = static_cast<uint32>(cmax(0, paths[i]->flags));
-                m_paths[i]->mesh = static_cast<uint8_t>(cclamp(paths[i]->mesh, 0, 255));
-                m_paths[i]->gravity = paths[i]->gravity;
-
-                int C;
-                for (C = 0; C < 8; C++)
-                {
-                    m_paths[i]->index[C] = paths[i]->index[C];
-                    m_paths[i]->connectionFlags[C] = paths[i]->connectionFlags[C];
-                }
-            }
-        }
-        else
-        {
-            g_numWaypoints = header.pointNumber;
-            PathOLD* paths[g_numWaypoints];
-
-            for (i = 0; i < g_numWaypoints; i++)
-            {
-                paths[i] = new(std::nothrow) PathOLD;
-                if (paths[i] == nullptr)
-                    continue;
-
-                fp.Read(paths[i], sizeof(PathOLD));
-
-                m_paths[i] = new(std::nothrow) Path;
-                if (m_paths[i] == nullptr)
-                    continue;
-
-                m_paths[i]->origin = paths[i]->origin;
-                m_paths[i]->radius = static_cast<uint8_t>(cclampf(paths[i]->radius, 0.0f, 255.0f));
-                m_paths[i]->flags = static_cast<uint32>(cmax(0, paths[i]->flags));
-                m_paths[i]->mesh = static_cast<uint8_t>(cclampf(paths[i]->campStartX, 0.0f, 255.0f));
-                m_paths[i]->gravity = paths[i]->campStartY;
-
-                int C;
-                for (C = 0; C < 8; C++)
-                {
-                    m_paths[i]->index[C] = paths[i]->index[C];
-                    m_paths[i]->connectionFlags[C] = paths[i]->connectionFlags[C];
-                }
-            }
-
-            Save();
-        }
-
-        m_waypointPaths = true;
-
-        if (cstrncmp(header.author, "EfeDursun125", 12) == 0)
-            sprintf(m_infoBuffer, "Using Official Waypoint File By: %s", header.author);
-        else
-            sprintf(m_infoBuffer, "Using Waypoint File By: %s", header.author);
-
-        fp.Close();
-    }
-    else if (ebot_download_waypoints.GetBool() && Download())
-    {
-        Load();
-        sprintf(m_infoBuffer, "%s.ewp is downloaded from the internet", GetMapName());
-    }
-    else
-    {
-        if (ebot_analyze_auto_start.GetBool())
-        {
-            g_waypoint->CreateBasic();
-
-            // no expand
-            for (i = 0; i < (Const_MaxWaypoints - 1); i++)
-                g_expanded[i] = false;
-
-            g_analyzewaypoints = true;
-        }
-        else
-        {
-            sprintf(m_infoBuffer, "%s.ewp does not exist, pleasue use 'ebot wp analyze' for create waypoints! (dont forget using 'ebot wp analyzeoff' when finished)", GetMapName());
-            AddLogEntry(LOG_ERROR, m_infoBuffer);
-        }
-
+        m_loadStatus.result = "rejected";
+        m_loadStatus.reason = "could not resolve a safe waypoint path";
+        AddLogEntry(LOG_ERROR, "%s", m_loadStatus.reason);
         return false;
     }
 
-    for (i = 0; i < g_numWaypoints; i++)
+    File file(fileName, "rb");
+    m_loadStatus.localOpened = file.IsValid();
+    if (m_loadStatus.localOpened)
+        m_loadStatus.openedPath = fileName;
+
+    String temporaryPath;
+    bool downloaded = false;
+    if (!file.IsValid() && m_loadStatus.downloadEnabled)
+    {
+        temporaryPath = WaypointFilePath("ewp.download", true);
+        downloaded = !temporaryPath.IsEmpty() && DownloadWaypoint(temporaryPath.GetBuffer()) && file.Open(temporaryPath, "rb");
+        if (downloaded)
+        {
+            m_loadStatus.openedPath = temporaryPath;
+            m_loadStatus.downloadResult = "received";
+        }
+        else
+        {
+            m_loadStatus.downloadResult = "failed";
+            if (!temporaryPath.IsEmpty())
+                remove(temporaryPath.GetBuffer());
+            AddLogEntry(LOG_ERROR, "Waypoint download failed for %.128s", GetMapName());
+        }
+    }
+
+    if (!file.IsValid())
+    {
+        m_loadStatus.result = "no file loaded";
+        if (m_loadStatus.autoAnalyzeEnabled && g_numWaypoints == 0 && StartAnalysis(true))
+            m_loadStatus.result = "no file loaded, analysis started";
+
+        if (!g_analyzewaypoints)
+        {
+            snprintf(m_infoBuffer, sizeof(m_infoBuffer), "No waypoint file for %.128s", GetMapName());
+            AddLogEntry(LOG_ERROR, "%s", m_infoBuffer);
+        }
+        return false;
+    }
+
+    WaypointHeader& header = m_loadStatus.header;
+    std::unique_ptr<Path> nodes[Const_MaxWaypoints];
+    const char* error = ReadWaypointGraph(file, header, nodes, &m_loadStatus.headerRead);
+    file.Close();
+    if (error != nullptr)
+    {
+        m_loadStatus.result = "rejected";
+        m_loadStatus.reason = error;
+        if (downloaded)
+            remove(temporaryPath.GetBuffer());
+        snprintf(m_infoBuffer, sizeof(m_infoBuffer), "Rejected waypoints for %.128s (format %d): %s",
+            GetMapName(), static_cast<int>(header.fileVersion), error);
+        AddLogEntry(LOG_ERROR, "%s", m_infoBuffer);
+        return false;
+    }
+
+    if (downloaded && rename(temporaryPath.GetBuffer(), fileName.GetBuffer()) != 0)
+    {
+        m_loadStatus.result = "download could not be installed";
+        remove(temporaryPath.GetBuffer());
+        AddLogEntry(LOG_ERROR, "Could not install downloaded waypoints for %.128s", GetMapName());
+        return false;
+    }
+
+    ClearGraph();
+    g_numWaypoints = header.pointNumber;
+    for (int i = 0; i < g_numWaypoints; ++i)
+    {
+        m_paths[i] = nodes[i].release();
         m_waypointDisplayTime[i] = 0.0f;
+    }
 
+    snprintf(m_infoBuffer, sizeof(m_infoBuffer), "Using waypoint file by %.32s", header.author);
+    m_loadStatus.loadedNodes = g_numWaypoints;
+    m_loadStatus.result = "loaded";
+    if (downloaded)
+        m_loadStatus.downloadResult = "installed";
+    m_activeGraphSource = downloaded ? "download" : "local file";
     InitTypes();
-
-    g_waypointsChanged = false;
-
+    g_botManager->InvalidateWaypointRoutes();
     m_pathDisplayTime = 0.0f;
     m_arrowDisplayTime = 0.0f;
-
-    g_botManager->InitQuota();
-
     return true;
 }
 
-void Waypoint::Save(void)
+static void PrintWaypointLine(edict_t* recipient, const char* format, ...)
 {
-    WaypointHeader header;
-
-    cmemset(header.header, 0, sizeof(header.header));
-    cmemset(header.mapName, 0, sizeof(header.mapName));
-    cmemset(header.author, 0, sizeof(header.author));
-
-    char waypointAuthor[32];
-
-    if (!FNullEnt(g_hostEntity))
-        sprintf(waypointAuthor, "%s", GetEntityName(g_hostEntity));
+    char line[768];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+    if (FNullEnt(recipient) || recipient == g_hostEntity)
+        ServerPrintNoTag("%s", line);
     else
-        sprintf(waypointAuthor, "E-Bot Waypoint Analyzer");
+        ClientPrint(recipient, print_console, "%s", line);
+}
 
-    cstrcpy(header.author, waypointAuthor);
+void Waypoint::PrintStatus(edict_t* recipient) const
+{
+    PrintWaypointLine(recipient, "Waypoint status for %s", GetMapName());
+    PrintWaypointLine(recipient, "Active graph: %s, %d nodes", m_activeGraphSource, g_numWaypoints);
+    if (CanUseWaypointFreeNavigation())
+        PrintWaypointLine(recipient, "Waypoint-free Zombie Mod: %s, peak local trace budget used: %d",
+            g_numWaypoints <= 0 ? "active" : "available", GetLocalNavigationTracePeak());
+    if (g_analyzewaypoints)
+        PrintWaypointLine(recipient, "Analyzer: %s (%d draft nodes)", m_analysisResult, m_analysisCount);
+    else
+        PrintWaypointLine(recipient, "Analyzer: %s", m_analysisResult);
+
+    if (!m_loadStatus.attempted)
+    {
+        PrintWaypointLine(recipient, "No waypoint file load has run for this map");
+        return;
+    }
+
+    PrintWaypointLine(recipient, "Resolved path: %s", m_loadStatus.resolvedPath.GetBuffer());
+    if (!m_loadStatus.openedPath.IsEmpty())
+        PrintWaypointLine(recipient, "Opened path: %s", m_loadStatus.openedPath.GetBuffer());
+    PrintWaypointLine(recipient, "At load: ebot_download_waypoints %d, ebot_analyze_auto_start %d",
+        static_cast<int>(m_loadStatus.downloadEnabled), static_cast<int>(m_loadStatus.autoAnalyzeEnabled));
+    PrintWaypointLine(recipient, "Local file: %s, download: %s",
+        m_loadStatus.localOpened ? "opened" : "unavailable",
+        m_loadStatus.downloadEnabled ? m_loadStatus.downloadResult : "disabled");
+    if (m_loadStatus.headerRead)
+        PrintWaypointLine(recipient, "File format: %d, declared nodes: %d",
+            static_cast<int>(m_loadStatus.header.fileVersion), static_cast<int>(m_loadStatus.header.pointNumber));
+    else
+        PrintWaypointLine(recipient, "File format and declared node count: unavailable");
+    PrintWaypointLine(recipient, "Last load: %s, loaded nodes: %d", m_loadStatus.result, m_loadStatus.loadedNodes);
+    if (m_loadStatus.reason != nullptr)
+        PrintWaypointLine(recipient, "Reason: %s", m_loadStatus.reason);
+}
+
+static constexpr struct
+{
+    const char* name;
+    uint32 bit;
+} waypointFlags[] = {
+    {"lift", WAYPOINT_LIFT},
+    {"crouch", WAYPOINT_CROUCH},
+    {"crossing", WAYPOINT_CROSSING},
+    {"goal", WAYPOINT_GOAL},
+    {"ladder", WAYPOINT_LADDER},
+    {"rescue", WAYPOINT_RESCUE},
+    {"camp", WAYPOINT_CAMP},
+    {"djump", WAYPOINT_DJUMP},
+    {"zmhmcamp", WAYPOINT_ZMHMCAMP},
+    {"avoid", WAYPOINT_AVOID},
+    {"usebutton", WAYPOINT_USEBUTTON},
+    {"hmcampmesh", WAYPOINT_HMCAMPMESH},
+    {"zombieonly", WAYPOINT_ZOMBIEONLY},
+    {"humanonly", WAYPOINT_HUMANONLY},
+    {"zombiepush", WAYPOINT_ZOMBIEPUSH},
+    {"fallrisk", WAYPOINT_FALLRISK},
+    {"specificgravity", WAYPOINT_SPECIFICGRAVITY},
+    {"onlyone", WAYPOINT_ONLYONE},
+    {"waituntil", WAYPOINT_WAITUNTIL},
+    {"fallcheck", WAYPOINT_FALLCHECK},
+    {"jump", WAYPOINT_JUMP},
+    {"sniper", WAYPOINT_SNIPER},
+    {"terrorist", WAYPOINT_TERRORIST},
+    {"counter", WAYPOINT_COUNTER}
+};
+
+void Waypoint::PrintFlagCounts(edict_t* recipient) const
+{
+    int counts[ARRAYSIZE_HLSDK(waypointFlags)]{};
+    int unflagged = 0;
+    for (int i = 0; i < g_numWaypoints; ++i)
+    {
+        const uint32 flags = m_activePaths[i]->flags;
+        if (flags == 0)
+            ++unflagged;
+        for (size_t flag = 0; flag < ARRAYSIZE_HLSDK(waypointFlags); ++flag)
+        {
+            if (flags & waypointFlags[flag].bit)
+                ++counts[flag];
+        }
+    }
+
+    PrintWaypointLine(recipient, "Active graph: %d waypoints, %d unflagged", g_numWaypoints, unflagged);
+    for (size_t flag = 0; flag < ARRAYSIZE_HLSDK(waypointFlags); ++flag)
+        PrintWaypointLine(recipient, "%s: %d", waypointFlags[flag].name, counts[flag]);
+}
+
+void Waypoint::PrintFlagSearch(edict_t* recipient, const char* flagName, const char* pageText) const
+{
+    if (IsNullString(flagName))
+    {
+        PrintWaypointLine(recipient, "Usage: ebot wp search <flag|unflagged> [page]. See ebot wp counts for flag names.");
+        return;
+    }
+
+    uint32 mask = 0;
+    const char* matchedName = nullptr;
+    if (cstricmp(flagName, "unflagged") == 0)
+        matchedName = "unflagged";
+    else
+    {
+        for (const auto& flag : waypointFlags)
+        {
+            if (cstricmp(flagName, flag.name) == 0)
+            {
+                mask = flag.bit;
+                matchedName = flag.name;
+                break;
+            }
+        }
+    }
+
+    if (matchedName == nullptr)
+    {
+        PrintWaypointLine(recipient, "Unknown waypoint flag. See ebot wp counts for flag names.");
+        return;
+    }
+
+    constexpr int pageSize = 8;
+    const auto matchesFlag = [mask](uint32 flags) { return mask == 0 ? flags == 0 : (flags & mask) != 0; };
+    int matches = 0;
+    for (int i = 0; i < g_numWaypoints; ++i)
+    {
+        if (matchesFlag(m_activePaths[i]->flags))
+            ++matches;
+    }
+
+    const int pages = cmax(1, (matches + pageSize - 1) / pageSize);
+    int page = 1;
+    if (!IsNullString(pageText))
+    {
+        char* end = nullptr;
+        const long value = strtol(pageText, &end, 10);
+        if (end == pageText || *end != 0 || value < 1 || value > pages)
+        {
+            PrintWaypointLine(recipient, "Invalid page for %s. Choose a page from 1 to %d.", matchedName, pages);
+            return;
+        }
+        page = static_cast<int>(value);
+    }
+
+    PrintWaypointLine(recipient, "%s: %d matches (page %d of %d)", matchedName, matches, page, pages);
+    int skip = (page - 1) * pageSize;
+    int shown = 0;
+    for (int i = 0; i < g_numWaypoints && shown < pageSize; ++i)
+    {
+        const Path& path = *m_activePaths[i];
+        if (!matchesFlag(path.flags))
+            continue;
+        if (skip > 0)
+        {
+            --skip;
+            continue;
+        }
+
+        char names[320]{};
+        size_t used = 0;
+        uint32 remainingFlags = path.flags;
+        for (const auto& flag : waypointFlags)
+        {
+            if (path.flags & flag.bit)
+            {
+                const size_t available = sizeof(names) - used;
+                const int length = snprintf(names + used, available, "%s%s", used ? ", " : "", flag.name);
+                if (length > 0)
+                    used += length < available ? length : available - 1;
+                remainingFlags &= ~flag.bit;
+            }
+        }
+        if (remainingFlags)
+            snprintf(names + used, sizeof(names) - used, "%sunknown 0x%08lx",
+                used ? ", " : "", static_cast<unsigned long>(remainingFlags));
+
+        PrintWaypointLine(recipient, "#%d (%.1f, %.1f, %.1f)  %s",
+            i, path.origin.x, path.origin.y, path.origin.z, path.flags ? names : "unflagged");
+        ++shown;
+    }
+}
+
+bool Waypoint::Save(void)
+{
+    const String destination = WaypointFilePath("ewp");
+    const String temporary = WaypointFilePath("ewp.tmp", true);
+    if (destination.IsEmpty() || temporary.IsEmpty())
+    {
+        AddLogEntry(LOG_ERROR, "Cannot save waypoints: could not resolve a safe waypoint path");
+        return false;
+    }
+
+    WaypointHeader header{};
+    snprintf(header.author, sizeof(header.author), "%s",
+        FNullEnt(g_hostEntity) ? "E-Bot Waypoint Analyzer" : GetEntityName(g_hostEntity));
 
     // remember the original waypoint author
     File rf(CheckSubfolderFile(), "rb");
     if (rf.IsValid())
     {
-        rf.Read(&header, sizeof(header));
+        WaypointHeader existing{};
+        if (rf.Read(&existing, sizeof(existing)) == 1)
+            snprintf(header.author, sizeof(header.author), "%.31s", existing.author);
         rf.Close();
     }
 
@@ -1827,47 +2169,57 @@ void Waypoint::Save(void)
     header.fileVersion = FV_WAYPOINT;
     header.pointNumber = g_numWaypoints;
 
-    File fp(CheckSubfolderFile(), "wb");
-
-    // file was opened
-    if (fp.IsValid())
+    if (g_numWaypoints <= 0)
     {
-        // write the waypoint header to the file...
-        fp.Write(&header, sizeof(header), 1);
-
-        // save the waypoint paths...
-        int i;
-        for (i = 0; i < g_numWaypoints; i++)
-            fp.Write(m_paths[i], sizeof(Path));
-
-        fp.Close();
+        AddLogEntry(LOG_ERROR, "Cannot save an empty waypoint graph for '%s'", GetMapName());
+        return false;
     }
-    else
+
+    File fp(temporary, "wb");
+    bool written = fp.IsValid() && fp.Write(&header, sizeof(header), 1) == 1;
+    for (int i = 0; written && i < g_numWaypoints; ++i)
+    {
+        Path* path = GetPath(i);
+        written = path != nullptr && ValidateWaypoint(*path, i, g_numWaypoints) == nullptr &&
+            fp.Write(path, sizeof(Path), 1) == 1;
+    }
+    written = written && fp.Flush();
+    written = fp.Close() && written;
+
+#ifdef PLATFORM_WIN32
+    const bool installed = written && MoveFileExA(temporary.GetBuffer(), destination.GetBuffer(), MOVEFILE_REPLACE_EXISTING);
+#else
+    const bool installed = written && rename(temporary.GetBuffer(), destination.GetBuffer()) == 0;
+#endif
+    if (!installed)
+    {
+        remove(temporary.GetBuffer());
         AddLogEntry(LOG_ERROR, "Error writing '%s' waypoint file", GetMapName());
+    }
+    return installed;
 }
 
 void Waypoint::SaveOLD(void)
 {
-    WaypointHeader header;
+    const String fileName = WaypointFilePath("pwf");
+    const String temporary = WaypointFilePath("pwf.tmp", true);
+    if (fileName.IsEmpty() || temporary.IsEmpty())
+    {
+        AddLogEntry(LOG_ERROR, "Cannot export waypoints: could not resolve a safe waypoint path");
+        return;
+    }
 
-    cmemset(header.header, 0, sizeof(header.header));
-    cmemset(header.mapName, 0, sizeof(header.mapName));
-    cmemset(header.author, 0, sizeof(header.author));
-
-    char waypointAuthor[32];
-
-    if (!FNullEnt(g_hostEntity))
-        sprintf(waypointAuthor, "%s", GetEntityName(g_hostEntity));
-    else
-        sprintf(waypointAuthor, "E-Bot Waypoint Analyzer");
-
-    cstrcpy(header.author, waypointAuthor);
+    WaypointHeader header{};
+    snprintf(header.author, sizeof(header.author), "%s",
+        FNullEnt(g_hostEntity) ? "E-Bot Waypoint Analyzer" : GetEntityName(g_hostEntity));
 
     // remember the original waypoint author
-    File rf(CheckSubfolderFileOLD(), "rb");
+    File rf(fileName, "rb");
     if (rf.IsValid())
     {
-        rf.Read(&header, sizeof(header));
+        WaypointHeader existing{};
+        if (rf.Read(&existing, sizeof(existing)) == 1)
+            snprintf(header.author, sizeof(header.author), "%.31s", existing.author);
         rf.Close();
     }
 
@@ -1877,109 +2229,80 @@ void Waypoint::SaveOLD(void)
     header.mapName[31] = 0;
     header.fileVersion = 7;
     header.pointNumber = cmin(g_numWaypoints, 1024);
+    if (header.pointNumber <= 0)
+        return;
 
-    File fp(CheckSubfolderFileOLD(), "wb");
+    File fp(temporary, "wb");
 
-    // file was opened
-    if (fp.IsValid())
+    bool written = fp.IsValid() && fp.Write(&header, sizeof(header)) == 1;
+    for (int i = 0; written && i < header.pointNumber; ++i)
     {
-        int i, x;
-
-        // write the waypoint header to the file...
-        fp.Write(&header, sizeof(header), 1);
-
-        PathOLD* paths[header.pointNumber];
-        for (i = 0; i < header.pointNumber; i++)
+        const Path* sourcePath = GetPath(i);
+        if (sourcePath == nullptr || ValidateWaypoint(*sourcePath, i, g_numWaypoints) != nullptr)
         {
-            paths[i] = new(std::nothrow) PathOLD;
-            if (paths[i] == nullptr)
-                continue;
-
-            paths[i]->pathNumber = i;
-            paths[i]->origin = m_paths[i]->origin;
-            paths[i]->flags = static_cast<int32>(m_paths[i]->flags);
-            paths[i]->radius = static_cast<float>(m_paths[i]->radius);
-
-            // sorry :(
-            paths[i]->campStartX = 0.0f;
-            paths[i]->campStartY = 0.0f;
-            paths[i]->campEndX = 0.0f;
-            paths[i]->campEndY = 0.0f;
-
-            for (x = 0; x < 8; x++)
-            {
-                paths[i]->index[x] = m_paths[i]->index[x];
-                paths[i]->connectionFlags[x] = m_paths[i]->connectionFlags[x];
-                paths[i]->connectionVelocity[x] = nullvec;
-                paths[i]->distances[x] = 0;
-            }
-
-            // iterate through connections and find, if it's a jump path
-            for (x = 0; x < Const_MaxPathIndex; x++)
-            {
-                // check if we got a valid connection
-                if (paths[i]->index[x] != -1)
-                {
-                    Vector myOrigin = paths[i]->origin;
-                    Vector waypointOrigin = paths[m_paths[i]->index[x]]->origin;
-                    paths[i]->distances[x] = static_cast<int32>((myOrigin - waypointOrigin).GetLength());
-
-                    if (paths[m_paths[i]->index[x]]->flags & WAYPOINT_CROUCH)
-                        waypointOrigin.z -= 18.0f;
-                    else
-                        waypointOrigin.z -= 36.0f;
-
-                    if (m_paths[i]->flags & WAYPOINT_CROUCH)
-                        myOrigin.z -= 18.0f;
-                    else
-                        myOrigin.z -= 36.0f;
-                    
-                    if (paths[i]->connectionFlags[x] & PATHFLAG_JUMP)
-                    {
-                        const float timeToReachWaypoint = csqrtf(SquaredF(waypointOrigin.x - myOrigin.x) + SquaredF(waypointOrigin.y - myOrigin.y) + SquaredF(waypointOrigin.z - myOrigin.z)) / 250.0f;
-                        paths[i]->connectionVelocity[x].x = (waypointOrigin.x - myOrigin.x) / timeToReachWaypoint;
-                        paths[i]->connectionVelocity[x].y = (waypointOrigin.y - myOrigin.y) / timeToReachWaypoint;
-                        paths[i]->connectionVelocity[x].z = ((waypointOrigin.z - myOrigin.z) * SquaredF(timeToReachWaypoint)) / timeToReachWaypoint;
-                    }
-                }
-            }
-
-            // save the waypoint paths...
-            fp.Write(paths[i], sizeof(PathOLD));
+            written = false;
+            break;
         }
 
-        fp.Close();
+        const Path& source = *sourcePath;
+        PathOLD record{};
+        record.pathNumber = i;
+        record.origin = source.origin;
+        record.flags = static_cast<int32>(source.flags);
+        record.radius = static_cast<float>(source.radius);
+
+        for (int slot = 0; slot < Const_MaxPathIndex; ++slot)
+        {
+            record.index[slot] = -1;
+            const int index = source.index[slot];
+            if (index < 0 || index >= header.pointNumber || index == i)
+                continue;
+
+            const Path* destinationPath = GetPath(index);
+            if (destinationPath == nullptr)
+            {
+                written = false;
+                break;
+            }
+            const Path& destination = *destinationPath;
+            record.index[slot] = static_cast<int16>(index);
+            record.connectionFlags[slot] = source.connectionFlags[slot];
+            record.distances[slot] = static_cast<int32>((source.origin - destination.origin).GetLength());
+
+            if (source.connectionFlags[slot] & PATHFLAG_JUMP)
+            {
+                const Vector offset = GetBottomOrigin(&destination) - GetBottomOrigin(&source);
+                const float travelTime = offset.GetLength() / 250.0f;
+                if (travelTime > 0.0f)
+                    record.connectionVelocity[slot] =
+                        Vector(offset.x / travelTime, offset.y / travelTime, offset.z * travelTime);
+            }
+        }
+
+        written = written && fp.Write(&record, sizeof(record)) == 1;
     }
-    else
+    written = written && fp.Flush();
+    written = fp.Close() && written;
+#ifdef PLATFORM_WIN32
+    const bool installed = written && MoveFileExA(temporary.GetBuffer(), fileName.GetBuffer(), MOVEFILE_REPLACE_EXISTING);
+#else
+    const bool installed = written && rename(temporary.GetBuffer(), fileName.GetBuffer()) == 0;
+#endif
+    if (!installed)
+    {
+        remove(temporary.GetBuffer());
         AddLogEntry(LOG_ERROR, "Error writing '%s' waypoint file", GetMapName());
+    }
 }
 
 String Waypoint::CheckSubfolderFile(void)
 {
-    String returnFile = "";
-    returnFile = FormatBuffer("%s/%s.ewp", GetWaypointDir(), GetMapName());
+    const String current = WaypointFilePath("ewp");
+    if (current.IsEmpty() || TryFileOpen(current))
+        return current;
 
-    if (TryFileOpen(returnFile))
-        return returnFile;
-    else
-    {
-        returnFile = FormatBuffer("%s/%s.pwf", GetWaypointDir(), GetMapName());
-        if (TryFileOpen(returnFile))
-            return returnFile;
-    }
-
-    return FormatBuffer("%s%s.ewp", GetWaypointDir(), GetMapName());
-}
-
-String Waypoint::CheckSubfolderFileOLD(void)
-{
-    String returnFile = "";
-    returnFile = FormatBuffer("%s/%s.pwf", GetWaypointDir(), GetMapName());
-
-    if (TryFileOpen(returnFile))
-        return returnFile;
-
-    return FormatBuffer("%s%s.pwf", GetWaypointDir(), GetMapName());
+    const String legacy = WaypointFilePath("pwf");
+    return !legacy.IsEmpty() && TryFileOpen(legacy) ? legacy : current;
 }
 
 // this function returns 2D traveltime to a position
@@ -2200,11 +2523,11 @@ bool Waypoint::IsNodeReachableWithJump(const Vector src, const Vector destinatio
 }
 
 // this function returns path information for waypoint pointed by id
-char* Waypoint::GetWaypointInfo(int id)
+const char* Waypoint::GetWaypointInfo(int id)
 {
     Path* path = GetPath(id);
     if (path == nullptr)
-        return "\0";
+        return "";
 
     bool jumpPoint = false;
 
@@ -2223,7 +2546,7 @@ char* Waypoint::GetWaypointInfo(int id)
     }
 
     static char messageBuffer[1024];
-    sprintf(messageBuffer, "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s", 
+    snprintf(messageBuffer, sizeof(messageBuffer), "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s",
         (path->flags == 0 && !jumpPoint) ? "(none)" : "", 
         path->flags & WAYPOINT_LIFT ? "LIFT " : "", 
         path->flags & WAYPOINT_CROUCH ? "CROUCH " : "", 
@@ -2373,7 +2696,8 @@ void Waypoint::Think(void)
                 float distance = (m_lastWaypoint - GetEntityOrigin(g_hostEntity)).GetLengthSquared();
                 int newWaypointDistance = (g_numWaypoints >= 800) ? 16384 : 12000;
 
-                if (g_waypoint->GetPath(g_waypoint->FindNearest(m_lastWaypoint, 10.0f))->radius == 0.0f)
+                const Path* previous = GetPath(FindNearest(m_lastWaypoint, 10.0f));
+                if (previous != nullptr && previous->radius == 0)
                     newWaypointDistance = 10000;
 
                 if (distance > newWaypointDistance)
@@ -2714,19 +3038,25 @@ void Waypoint::ShowWaypointMsg(void)
         }
 
         // check if we need to show the cached point index
-        if (m_cacheWaypointIndex != -1)
+        const Path* cachedPath = GetPath(m_cacheWaypointIndex);
+        if (cachedPath != nullptr)
         {
             length += sprintf(&tempMessage[length], "\n    Cached Waypoint Information:\n\n"
                 "      Waypoint %d of %d, Radius: %d\n"
-                "      Flags: %s\n", m_cacheWaypointIndex, g_numWaypoints, m_paths[m_cacheWaypointIndex]->radius, GetWaypointInfo(m_cacheWaypointIndex), (!(m_paths[m_cacheWaypointIndex]->flags & WAYPOINT_HMCAMPMESH) && !(m_paths[m_cacheWaypointIndex]->flags & WAYPOINT_ZMHMCAMP)) ? "" : "Mesh ID: %d", static_cast<int>(m_paths[m_cacheWaypointIndex]->mesh));
+                "      Flags: %s\n", m_cacheWaypointIndex, g_numWaypoints, cachedPath->radius, GetWaypointInfo(m_cacheWaypointIndex));
+            if (cachedPath->flags & (WAYPOINT_HMCAMPMESH | WAYPOINT_ZMHMCAMP))
+                length += sprintf(&tempMessage[length], "      Mesh ID: %d\n", static_cast<int>(cachedPath->mesh));
         }
 
         // check if we need to show the facing point index, only if no menu to show
-        if (m_facingAtIndex != -1 && g_clients[ENTINDEX(g_hostEntity) - 1].menu == nullptr)
+        const Path* facingPath = GetPath(m_facingAtIndex);
+        const int hostIndex = ENTINDEX(g_hostEntity) - 1;
+        if (facingPath != nullptr && hostIndex >= 0 && hostIndex < engine->GetMaxClients() &&
+            g_clients[hostIndex].menu == nullptr)
         {
-            length += sprintf(&tempMessage[length], "\n    Facing Waypoint Information:\n\n"
+            sprintf(&tempMessage[length], "\n    Facing Waypoint Information:\n\n"
                 "      Waypoint %d of %d, Radius: %d\n"
-                "      Flags: %s\n", m_facingAtIndex, g_numWaypoints, m_paths[m_facingAtIndex]->radius, GetWaypointInfo(m_facingAtIndex));
+                "      Flags: %s\n", m_facingAtIndex, g_numWaypoints, facingPath->radius, GetWaypointInfo(m_facingAtIndex));
         }
 
         // draw entire message
@@ -2910,7 +3240,7 @@ bool Waypoint::NodesValid(void)
 
 float Waypoint::GetPathDistance(const int srcIndex, const int destIndex)
 {
-    if (srcIndex == -1 || destIndex == -1)
+    if (!IsValidWaypoint(srcIndex) || !IsValidWaypoint(destIndex))
         return FLT_MAX;
 
     if (srcIndex == destIndex)
@@ -3078,7 +3408,7 @@ void Waypoint::CreateBasic(void)
 
         Vector origin = GetEntityOrigin(ent);
 
-        if (g_analyzewaypoints && FindNearest(origin, 250.0f) == -1)
+        if (m_paths == m_analysisPaths && FindNearest(origin, 250.0f) == -1)
             Add(2, Vector(origin.x, origin.y, (origin.z + 36.0f))); // goal waypoints will be added by analyzer
         else if (FindNearest(origin, 50.0f) == -1)
             Add(100, Vector(origin.x, origin.y, (origin.z + 36.0f)));
@@ -3114,10 +3444,7 @@ void Waypoint::CreateBasic(void)
 
 Path* Waypoint::GetPath(const int id)
 {
-    if (!IsValidWaypoint(id))
-        return m_paths[CRandomInt(0, g_numWaypoints - 1)];
-
-    return m_paths[id];
+    return IsValidWaypoint(id) ? m_paths[id] : nullptr;
 }
 
 // this function stores the bomb position as a vector
@@ -3133,7 +3460,7 @@ void Waypoint::SetBombPosition(const bool shouldReset)
     edict_t* ent = nullptr;
     while (!FNullEnt(ent = FIND_ENTITY_BY_CLASSNAME(ent, "grenade")))
     {
-        if (cstrcmp(STRING(ent->v.model) + 9, "c4.mdl") == 0)
+        if (cstrcmp(GetWorldModelName(ent), "c4.mdl") == 0)
         {
             m_foundBombOrigin = GetEntityOrigin(ent);
             break;
@@ -3160,21 +3487,28 @@ void Waypoint::SetFindIndex(const int index)
 
 int Waypoint::AddGoalScore(int index, int other[4])
 {
+    if (GetPath(index) == nullptr)
+        return -1;
     Array <int> left;
 
     if (m_goalsScore[index] < 1024.0f)
         left.Push(index);
 
-    for (int i = 0; i < 3; i++)
+    int alternatives[4];
+    int count = 0;
+    for (int i = 0; other != nullptr && i < 4; ++i)
     {
-        if (m_goalsScore[other[i]] < 1024.0f)
+        if (GetPath(other[i]) == nullptr)
+            continue;
+        alternatives[count++] = other[i];
+        if (i < 3 && m_goalsScore[other[i]] < 1024.0f)
             left.Push(other[i]);
     }
 
-    if (left.IsEmpty())
-        index = other[CRandomInt(0, 3)];
-    else
+    if (!left.IsEmpty())
         index = left.GetRandomElement();
+    else if (count != 0)
+        index = alternatives[CRandomInt(0, count - 1)];
 
     if (m_paths[index]->flags & WAYPOINT_GOAL)
         m_goalsScore[index] += 384.0f;
@@ -3195,7 +3529,6 @@ void Waypoint::ClearGoalScore(void)
 
 Waypoint::Waypoint(void)
 {
-    m_waypointPaths = false;
     m_endJumpPoint = false;
     m_learnJumpWaypoint = false;
     m_timeJumpStarted = 0.0f;
@@ -3225,6 +3558,5 @@ Waypoint::Waypoint(void)
 
 Waypoint::~Waypoint(void)
 {
-    m_pathDisplayTime = 0.0f;
-    m_arrowDisplayTime = 0.0f;
+    Initialize();
 }

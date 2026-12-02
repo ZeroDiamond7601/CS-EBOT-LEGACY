@@ -31,101 +31,63 @@
 ConVar ebot_chat("ebot_chat", "1");
 
 // this function strips 'clan' tags specified below in given string buffer
-void StripTags(char* buffer)
+static void StripTags(char* buffer)
 {
-    // first three tags for Enhanced POD-Bot (e[POD], 3[POD], E[POD])
-    char* tagOpen[] = { "e[P", "3[P", "E[P", "-=", "-[", "-]", "-}", "-{", "<[", "<]", "[-", "]-", "{-", "}-", "[[", "[", "{", "]", "}", "<", ">", "-", "|", "=", "+", "(" };
-    char* tagClose[] = { "]", "]", "]", "=-", "]-", "[-", "{-", "}-", "]>", "[>", "-]", "-[", "-}", "-{", "]]", "]", "}", "[", "{", ">", "<", "-", "|", "=", "+", ")" };
+    const char* tagOpen[] = { "e[P", "3[P", "E[P", "-=", "-[", "-]", "-}", "-{", "<[", "<]", "[-", "]-", "{-", "}-", "[[", "[", "{", "]", "}", "<", ">", "-", "|", "=", "+", "(" };
+    const char* tagClose[] = { "]", "]", "]", "=-", "]-", "[-", "{-", "}-", "]>", "[>", "-]", "-[", "-}", "-{", "]]", "]", "}", "[", "{", ">", "<", "-", "|", "=", "+", ")" };
 
-    int index, fieldStart, fieldStop, i;
-    const int length = cstrlen(buffer); // get length of string
-
-    // foreach known tag...
-    auto size = ARRAYSIZE_HLSDK(tagOpen);
-    for (index = 0; index < size; index++)
+    for (size_t index = 0; index < ARRAYSIZE_HLSDK(tagOpen); ++index)
     {
-        fieldStart = cstrstr(buffer, tagOpen[index]) - buffer; // look for a tag start
-
-        // have we found a tag start?
-        if (fieldStart >= 0 && fieldStart < 32)
+        while (char* open = cstrstr(buffer, tagOpen[index]))
         {
-            fieldStop = cstrstr(buffer, tagClose[index]) - buffer; // look for a tag stop
+            if (open - buffer >= 32)
+                break;
 
-            // have we found a tag stop?
-            if ((fieldStop > fieldStart) && (fieldStop < 32))
-            {
-                const int close = cstrlen(tagClose[index]);
-                for (i = fieldStart; i < length - (fieldStop + close - fieldStart); i++)
-                    buffer[i] = buffer[i + (fieldStop + close - fieldStart)]; // overwrite the buffer with the stripped string
+            char* close = cstrstr(open + cstrlen(tagOpen[index]), tagClose[index]);
+            if (close == nullptr || close - buffer >= 32)
+                break;
 
-                buffer[i] = 0x0; // terminate the string
-            }
+            const char* tail = close + cstrlen(tagClose[index]);
+            cmemmove(open, tail, cstrlen(tail) + 1);
         }
     }
 
-    // have we stripped too much (all the stuff)?
-    if (cstrlen(buffer) > 0)
+    for (size_t index = 0; index < ARRAYSIZE_HLSDK(tagOpen); ++index)
     {
-        cstrtrim(buffer); // if so, string is just a tag
+        char* open = cstrstr(buffer, tagOpen[index]);
+        if (open == nullptr || open - buffer >= 32)
+            continue;
 
-        // strip just the tag part..
-        size = ARRAYSIZE_HLSDK(tagOpen);
-        for (index = 0; index < size; index++)
+        const char* tail = open + cstrlen(tagOpen[index]);
+        cmemmove(open, tail, cstrlen(tail) + 1);
+        char* close = cstrstr(buffer, tagClose[index]);
+        if (close != nullptr && close - buffer < 32)
         {
-            fieldStart = cstrstr(buffer, tagOpen[index]) - buffer; // look for a tag start
-
-            // have we found a tag start?
-            if (fieldStart >= 0 && fieldStart < 32)
-            {
-                const int open = cstrlen(tagOpen[index]);
-                fieldStop = fieldStart + open; // set the tag stop
-
-                for (i = fieldStart; i < length - open; i++)
-                    buffer[i] = buffer[i + open]; // overwrite the buffer with the stripped string
-
-                buffer[i] = 0x0; // terminate the string
-
-                fieldStart = cstrstr(buffer, tagClose[index]) - buffer; // look for a tag stop
-
-                // have we found a tag stop ?
-                if (fieldStart >= 0 && fieldStart < 32)
-                {
-                    const int close = cstrlen(tagClose[index]);
-                    fieldStop = fieldStart + close; // set the tag stop
-
-                    for (i = fieldStart; i < length - close; i++)
-                        buffer[i] = buffer[i + close]; // overwrite the buffer with the stripped string
-
-                    buffer[i] = 0; // terminate the string
-                }
-            }
+            tail = close + cstrlen(tagClose[index]);
+            cmemmove(close, tail, cstrlen(tail) + 1);
         }
     }
 
-    cstrtrim(buffer); // to finish, strip eventual blanks after and before the tag marks
+    cstrtrim(buffer);
 }
 
-// this function humanize player name (i.e. trim clan and switch to lower case (sometimes))
-char* HumanizeName(char* name)
+static String HumanizeName(const char* name)
 {
-    char outputName[256]; // create return name buffer
-    cstrncpy(outputName, name, sizeof(outputName)); // copy name to new buffer
+    char outputName[256]{};
+    cstrncpy(outputName, name, sizeof(outputName) - 1);
 
-    // drop tag marks, 75 percent of time
-    if (CRandomInt(1, 100) < 75)
+    if (ChanceOf(75))
         StripTags(outputName);
     else
         cstrtrim(outputName);
 
-    // sometimes switch name to lower characters
-    if (CRandomInt(1, 100) < 50)
+    if (ChanceOf(50))
     {
-        size_t i;
-        for (i = 0; i < cstrlen(outputName); i++)
-            outputName[i] = ctolower(outputName[i]); // to lower case
+        for (char* c = outputName; *c != 0; ++c)
+            *c = static_cast<char>(ctolower(*c));
     }
 
-    return &outputName[0]; // return terminated string
+    return outputName;
 }
 
 // this function humanize chat string to be more handwritten
@@ -175,6 +137,12 @@ void Bot::PrepareChatMessage(char* text)
 
     cmemset(&m_tempStrings, 0, sizeof(m_tempStrings));
 
+    const auto append = [this](const char* value)
+    {
+        const size_t length = cstrlen(m_tempStrings);
+        snprintf(m_tempStrings + length, sizeof(m_tempStrings) - length, "%s", value);
+    };
+
     char* textStart = text;
     char* pattern = text;
 
@@ -189,7 +157,17 @@ void Bot::PrepareChatMessage(char* text)
         {
             const int length = pattern - textStart;
             if (length > 0)
-                cstrncpy(m_tempStrings, textStart, length);
+            {
+                const size_t used = cstrlen(m_tempStrings);
+                snprintf(m_tempStrings + used, sizeof(m_tempStrings) - used, "%.*s", length, textStart);
+            }
+
+            if (pattern[1] == 0)
+            {
+                append("%");
+                textStart = pattern + 1;
+                break;
+            }
 
             pattern++;
 
@@ -222,16 +200,16 @@ void Bot::PrepareChatMessage(char* text)
                 talkEntity = entity;
 
                 if (!FNullEnt(talkEntity))
-                    cstrcat(m_tempStrings, HumanizeName(const_cast<char*>(GetEntityName(talkEntity))));
+                    append(HumanizeName(GetEntityName(talkEntity)).GetBuffer());
             }
             // mapname?
             else if (*pattern == 'm')
-                cstrcat(m_tempStrings, GetMapName());
+                append(GetMapName());
             // roundtime?
             else if (*pattern == 'r')
             {
                 const int time = static_cast<int>(g_timeRoundEnd - engine->GetTime());
-                cstrcat(m_tempStrings, FormatBuffer("%02d:%02d", time / 60, time % 60));
+                append(FormatBuffer("%02d:%02d", time / 60, time % 60));
             }
             // chat reply?
             else if (*pattern == 's')
@@ -239,7 +217,7 @@ void Bot::PrepareChatMessage(char* text)
                 talkEntity = INDEXENT(m_sayTextBuffer.entityIndex);
 
                 if (!FNullEnt(talkEntity))
-                    cstrcat(m_tempStrings, HumanizeName(const_cast<char*>(GetEntityName(talkEntity))));
+                    append(HumanizeName(GetEntityName(talkEntity)).GetBuffer());
             }
             // teammate alive?
             else if (*pattern == 't')
@@ -269,7 +247,7 @@ void Bot::PrepareChatMessage(char* text)
                         talkEntity = entity;
 
                     if (!FNullEnt(talkEntity))
-                        cstrcat(m_tempStrings, HumanizeName(const_cast<char*>(GetEntityName(talkEntity))));
+                        append(HumanizeName(GetEntityName(talkEntity)).GetBuffer());
                 }
                 else // no teammates alive...
                 {
@@ -293,7 +271,7 @@ void Bot::PrepareChatMessage(char* text)
                         talkEntity = entity;
 
                         if (!FNullEnt(talkEntity))
-                            cstrcat(m_tempStrings, HumanizeName(const_cast<char*>(GetEntityName(talkEntity))));
+                            append(HumanizeName(GetEntityName(talkEntity)).GetBuffer());
                     }
                 }
             }
@@ -321,7 +299,7 @@ void Bot::PrepareChatMessage(char* text)
                     talkEntity = entity;
 
                     if (!FNullEnt(talkEntity))
-                        cstrcat(m_tempStrings, HumanizeName(const_cast<char*>(GetEntityName(talkEntity))));
+                        append(HumanizeName(GetEntityName(talkEntity)).GetBuffer());
                 }
                 else // no teammates alive...
                 {
@@ -345,7 +323,7 @@ void Bot::PrepareChatMessage(char* text)
                         talkEntity = entity;
 
                         if (!FNullEnt(talkEntity))
-                            cstrcat(m_tempStrings, HumanizeName(const_cast<char*>(GetEntityName(talkEntity))));
+                            append(HumanizeName(GetEntityName(talkEntity)).GetBuffer());
                     }
                 }
             }
@@ -354,33 +332,33 @@ void Bot::PrepareChatMessage(char* text)
                 if (g_gameVersion == CSVER_CZERO)
                 {
                     if (CRandomInt(1, 10) < 4)
-                        cstrcat(m_tempStrings, "cscz");
+                        append("cscz");
                     else
-                        cstrcat(m_tempStrings, "Condition Zero");
+                        append("Condition Zero");
                 }
                 else if (g_gameVersion == CSVER_CSTRIKE || g_gameVersion == CSVER_VERYOLD)
                 {
                     if (CRandomInt(1, 10) < 4)
-                        cstrcat(m_tempStrings, "cs 1.6");
+                        append("cs 1.6");
                     else
-                        cstrcat(m_tempStrings, "Counter-Strike");
+                        append("Counter-Strike");
                 }
                 else if (g_gameVersion == HALFLIFE)
                 {
                     if (CRandomInt(1, 10) < 4)
-                        cstrcat(m_tempStrings, "hl");
+                        append("hl");
                     else
-                        cstrcat(m_tempStrings, "Half-Life");
+                        append("Half-Life");
                 }
                 else
-                    cstrcat(m_tempStrings, "this game");
+                    append("this game");
             }
             else if (*pattern == 'v')
             {
                 talkEntity = m_lastVictim;
 
                 if (!FNullEnt(talkEntity))
-                    cstrcat(m_tempStrings, HumanizeName(const_cast<char*>(GetEntityName(talkEntity))));
+                    append(HumanizeName(GetEntityName(talkEntity)).GetBuffer());
             }
 
             pattern++;
@@ -389,10 +367,10 @@ void Bot::PrepareChatMessage(char* text)
     }
 
     // let the bots make some mistakes...
-    char tempString[160];
-    cstrncpy(tempString, textStart, sizeof(tempString));
+    char tempString[160]{};
+    cstrncpy(tempString, textStart, sizeof(tempString) - 1);
     HumanizeChat(tempString);
-    cstrcat(m_tempStrings, tempString);
+    append(tempString);
 }
 
 // this function checks is string contain keyword, and generates relpy to it
@@ -415,7 +393,8 @@ bool Bot::CheckKeywords(char* tempMessage, char* reply)
     }
 
     // didn't find a keyword? 40% of the time use some universal reply
-    if (ChanceOf(40) && !g_chatFactory[CHAT_NOKW].IsEmpty())
+    if (g_chatFactory.GetElementNumber() > CHAT_NOKW &&
+        ChanceOf(40) && !g_chatFactory[CHAT_NOKW].IsEmpty())
     {
         cstrcpy(reply, g_chatFactory[CHAT_NOKW].GetRandomElement().GetBuffer());
         return true;

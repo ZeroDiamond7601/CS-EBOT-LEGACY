@@ -24,7 +24,6 @@
 
 #include <core.h>
 
-float m_randomJoinTime = 0.0f; // for simulating server
 
 bool g_isMetamod = false;
 bool g_roundEnded = true;
@@ -34,13 +33,11 @@ bool g_bombSayString = false;
 bool g_editNoclip = false;
 bool g_isFakeCommand = false;
 bool g_waypointOn = false;
-bool g_waypointsChanged = true;
 bool g_autoWaypoint = false;
 bool g_bLearnJumpWaypoint = false;
 bool g_leaderChoosen[2] = { false, false };
 bool g_analyzewaypoints = false;
 bool g_analyzeputrequirescrouch = false;
-bool g_expanded[Const_MaxWaypoints];
 bool g_sendMessage = false;
 bool g_isXash = false;
 
@@ -80,6 +77,7 @@ char g_fakeArgv[256];
 
 // Entity Data
 int g_entityId[entityNum];
+int g_entitySerial[entityNum];
 int g_entityTeam[entityNum];
 int g_entityAction[entityNum];
 
