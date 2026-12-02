@@ -1,23 +1,57 @@
-# CS 1.6 E-BOT LEGACY ![GitHub all releases](https://img.shields.io/github/downloads/EfeDursun125/CS-EBOT-LEGACY/total)
-[Click HERE To Join EBOT Discord Server](http://discord.gg/v7PesBamXt)
+# E-Bot Legacy R12
 
-Legacy one is fine tuned ebot 1.07
+E-Bot is a SyPB-based bot plugin for Counter-Strike 1.6, with support for standard play, deathmatch, and Zombie Mod. This fork's `R12-stability` branch builds on [EfeDursun125's Legacy R12 release](https://github.com/EfeDursun125/CS-EBOT-LEGACY/releases/tag/R12).
 
-AI Bot for Counter-Strike based on SyPB
+## What changed in this fork
 
-This bot can be used for default gamemodes, deathmatch and zombie.
+- Hardened bot creation, disconnects, map changes, and plugin shutdown.
+- Added validation around waypoint data, entity slots, bot commands, and engine messages.
+- Added waypoint-free navigation for Zombie Mod and a configurable delay between bot joins.
 
-<a href="https://www.buymeacoffee.com/efedursun125"><img src="https://img.buymeacoffee.com/button-api/?text=Buy me a coffee&emoji=&slug=efedursun125&button_colour=FFDD00&font_colour=000000&font_family=Cookie&outline_colour=000000&coffee_colour=ffffff" /></a>
+## Build
 
-# E-Bot Requires VCRedist (For Windows)
-If you see badf load on console (when you type "meta list") install this.
+### Linux (32-bit)
 
-[Click HERE To Download](https://aka.ms/vs/17/release/vc_redist.x86.exe)
+Use CMake and a C++ toolchain with 32-bit glibc development libraries. Run these commands from the repository root.
 
-# How to install
-1. Download & install metamod if you dont have.
-2. Download latest ebot release.
-3. Put ebot folder to "cstrike\addons"
-4. Open "cstrike\addons\metamod\plugins.ini"
-5. (For Windows) Add that line "win32 addons\ebot\dlls\ebot.dll" and save it.
-6. (For Linux) Add that line "linux addons/ebot/dlls/ebot.so" and save it.
+```sh
+cmake -S project -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+```
+
+The build writes `project/ebot/ebot.so`.
+
+### Windows (32-bit)
+
+Open `project/ebot.sln` in Visual Studio with the Windows SDK and C++ Clang tools installed. Build the `Release | x86` solution configuration to produce `project/ebot_release/ebot.dll`. If `meta list` reports `badf load`, check that the [x86 Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x86.exe) is installed.
+
+## Install with Metamod
+
+1. Install Metamod for your Counter-Strike server.
+2. On a fresh install, copy the upstream R12 `ebot` addon folder into `cstrike/addons/`. On an existing install, keep your configs and waypoint files.
+3. Copy the binary built from this branch into `cstrike/addons/ebot/dlls/`.
+4. Add the line for your operating system to `cstrike/addons/metamod/plugins.ini`.
+
+```ini
+linux addons/ebot/dlls/ebot.so
+win32 addons\ebot\dlls\ebot.dll
+```
+
+Restart the server and run `meta list` to verify that eBot loaded.
+
+## Configuration
+
+Copy the settings you want from the examples into `cstrike/addons/ebot/ebot.cfg`.
+
+- [Bot join delay](configs/ebot-join-delay.cfg) sets the spacing between joins.
+- [Waypoint-free Zombie Mod](configs/ebot-waypoint-free.cfg) enables local navigation and disables waypoint downloads and automatic analysis for testing. To apply it to one map, put the settings in `cstrike/maps/<map>_ebot.cfg`.
+
+## Verification
+
+The Windows x86 AddressSanitizer [regression suite](tests/production_safety.cpp) passed. Local Windows HLDS checks covered bot joins and removals, two map changes, and a clean shutdown. A separate run logged 32 bot joins. Linux i386 release and sanitizer builds compiled. Linux runtime testing, sustained full-server play, and the full Zombie Plague Special/AMXX stack remain unverified.
+
+## License and credits
+
+E-Bot Legacy was developed by EfeDursun125 and is distributed under the [MIT License](LICENSE).
+
+[Upstream E-Bot Discord](https://discord.gg/v7PesBamXt) · [Support the original developer](https://www.buymeacoffee.com/efedursun125)
