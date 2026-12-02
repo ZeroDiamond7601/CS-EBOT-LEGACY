@@ -3212,7 +3212,7 @@ void Bot::ChooseAimDirection(void)
 
 	unsigned int flags = m_aimFlags;
 
-	if (!IsValidWaypoint(m_currentWaypointIndex))
+	if (g_waypoint->GetPath(m_currentWaypointIndex) == nullptr)
 		GetValidWaypoint();
 	else
 	{
@@ -3298,9 +3298,8 @@ void Bot::ChooseAimDirection(void)
 					m_camp = m_lastEnemyOrigin;
 				else
 				{
-					int aimIndex = GetCampAimingWaypoint();
-					if (IsValidWaypoint(aimIndex))
-						m_camp = g_waypoint->GetPath(aimIndex)->origin;
+					if (const Path* aim = g_waypoint->GetPath(GetCampAimingWaypoint()))
+						m_camp = aim->origin;
 				}
 
 				m_nextCampDirTime = engine->GetTime() + CRandomFloat(1.5f, 5.0f);
@@ -3323,9 +3322,8 @@ void Bot::ChooseAimDirection(void)
 
 			if (recalcPath)
 			{
-				const int aimIndex = GetCampAimingWaypoint();
-				if (IsValidWaypoint(aimIndex))
-					m_camp = g_waypoint->GetPath(aimIndex)->origin;
+				if (const Path* aim = g_waypoint->GetPath(GetCampAimingWaypoint()))
+					m_camp = aim->origin;
 				m_lookAt = m_camp;
 
 				m_timeNextTracking = engine->GetTime() + 0.54f;
@@ -3361,9 +3359,8 @@ void Bot::ChooseAimDirection(void)
 					m_camp = m_lastDamageOrigin;
 				else
 				{
-					int aimIndex = GetCampAimingWaypoint();
-					if (IsValidWaypoint(aimIndex))
-						m_camp = g_waypoint->GetPath(aimIndex)->origin;
+					if (const Path* aim = g_waypoint->GetPath(GetCampAimingWaypoint()))
+						m_camp = aim->origin;
 				}
 
 				m_nextCampDirTime = engine->GetTime() + CRandomFloat(1.5f, 5.0f);
@@ -3375,9 +3372,8 @@ void Bot::ChooseAimDirection(void)
 				m_camp = m_lastDamageOrigin;
 			else
 			{
-				int aimIndex = GetCampAimingWaypoint();
-				if (IsValidWaypoint(aimIndex))
-					m_camp = g_waypoint->GetPath(aimIndex)->origin;
+				if (const Path* aim = g_waypoint->GetPath(GetCampAimingWaypoint()))
+					m_camp = aim->origin;
 			}
 			
 
@@ -3388,12 +3384,9 @@ void Bot::ChooseAimDirection(void)
 	}
 	else if (flags & AIM_NAVPOINT)
 	{
-		if (!IsValidWaypoint(m_currentWaypointIndex))
-			return;
-
 		if (!FNullEnt(m_breakableEntity) && m_breakableEntity->v.health > 0.0f && m_breakable != nullvec)
 			m_lookAt = m_breakable;
-		else if (m_waypoint.flags & WAYPOINT_LADDER)
+		else if ((m_waypoint.flags & WAYPOINT_LADDER) && g_waypoint->GetPath(m_currentWaypointIndex) != nullptr)
 		{
 			m_aimStopTime = 0.0f;
 			m_lookAt = m_destOrigin + pev->view_ofs;
@@ -4083,29 +4076,32 @@ void Bot::RunTask(void)
 		m_checkTerrain = true;
 
 		// if we've got new enemy...
-		if (!FNullEnt(m_enemy) || FNullEnt(m_lastEnemy))
+		if (!FNullEnt(m_enemy) || !IsAlive(m_lastEnemy))
 		{
 			// forget about it...
 			TaskComplete();
 			m_prevGoalIndex = -1;
 
 			SetLastEnemy(nullptr);
+			break;
 		}
-		else if (GetTeam(m_lastEnemy) == m_team)
+		if (GetTeam(m_lastEnemy) == m_team)
 		{
 			// don't hunt down our teammate...
 			RemoveCertainTask(TASK_HUNTENEMY);
 			m_prevGoalIndex = -1;
+			break;
 		}
-		else if (DoWaypointNav()) // reached last enemy pos?
+		if (DoWaypointNav()) // reached last enemy pos?
 		{
 			// forget about it...
 			TaskComplete();
 			m_prevGoalIndex = -1;
 
 			SetLastEnemy(nullptr);
+			break;
 		}
-		else if (!GoalIsValid()) // do we need to calculate a new path?
+		if (!GoalIsValid()) // do we need to calculate a new path?
 		{
 			DeleteSearchNodes();
 
@@ -7096,9 +7092,10 @@ float Bot::GetEstimatedReachTime(void)
 	float estimatedTime = 6.0f; // time to reach next waypoint
 
 	// calculate 'real' time that we need to get from one waypoint to another
-	if (IsValidWaypoint(m_currentWaypointIndex) && IsValidWaypoint(m_prevWptIndex))
+	const Path* previous = g_waypoint->GetPath(m_prevWptIndex);
+	if (previous != nullptr && IsValidWaypoint(m_currentWaypointIndex))
 	{
-		const float distance = (g_waypoint->GetPath(m_prevWptIndex)->origin - m_waypoint.origin).GetLengthSquared();
+		const float distance = (previous->origin - m_waypoint.origin).GetLengthSquared();
 
 		// caclulate estimated time
 		estimatedTime = 5.0f * (distance / SquaredF(pev->maxspeed));

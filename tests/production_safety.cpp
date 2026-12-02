@@ -58,6 +58,7 @@ void ConfigureEngine()
     g_engfuncs.pfnEntOffsetOfPEntity = EntityIndex;
     g_engfuncs.pfnIndexOfEdict = EntityIndex;
     g_engfuncs.pfnPEntityOfEntIndex = IndexedEntity;
+    g_engfuncs.pfnFindEntityInSphere = [](edict_t*, const float*, float) -> edict_t* { return nullptr; };
     g_engfuncs.pfnGetGameDir = [](char* path) { strcpy(path, "cstrike"); };
     g_engfuncs.pfnServerPrint = [](const char* text) { consoleText = text; };
     g_engfuncs.pfnIsDedicatedServer = []() { return 1; };
@@ -115,6 +116,12 @@ void TestEngineBoundaries()
     edict_t& player = edicts[32];
     player.free = false;
     player.v.flags = FL_CLIENT | FL_FAKECLIENT;
+    player.v.health = 100.0f;
+    player.v.deadflag = DEAD_NO;
+    assert(IsAlive(&player));
+    player.free = true;
+    assert(!IsAlive(&player));
+    player.free = false;
     LoadEntityData();
     assert(g_clients[31].ent == &player && g_clients[31].index == 31);
     assert(g_clients[30].ent == nullptr && g_clients[30].index == -1);
@@ -174,6 +181,29 @@ void TestEngineBoundaries()
     assert(g_clients[31].ent == nullptr && !engine->GetClientByIndex(31).IsPlayer());
 }
 
+void TestWaypointAimFallback()
+{
+    assert(g_numWaypoints == 0);
+    edict_t& player = edicts[32];
+    const entvars_t original = player.v;
+    player.v.origin = Vector(100.0f, 0.0f, 0.0f);
+    player.v.maxspeed = 250.0f;
+
+    Bot bot(nullptr, 50, 0, 0, 0);
+    bot.pev = &player.v;
+    bot.m_isAlive = true;
+    bot.m_buyingFinished = true;
+    bot.m_slowthinktimer = gameGlobals.time + 1.0f;
+    bot.m_destOrigin = Vector(100.0f, 100.0f, 0.0f);
+    bot.PushTask(TASK_PAUSE, TASKPRI_PAUSE, -1, gameGlobals.time + 1.0f, true);
+
+    bot.Think();
+    bot.FacePosition();
+    assert(bot.GetCurrentTaskID() == TASK_PAUSE);
+    assert(player.v.v_angle.y == 90.0f);
+    player.v = original;
+}
+
 void TestWaypoints(const char* original)
 {
     namespace fs = std::filesystem;
@@ -198,6 +228,7 @@ int main(int argc, char** argv)
     ConfigureEngine();
     TestContainers();
     TestEngineBoundaries();
+    TestWaypointAimFallback();
     assert(catoi("2147483647") == INT_MAX);
     assert(catoi("-2147483648") == INT_MIN);
     assert(catoi("9999999999999") == INT_MAX);

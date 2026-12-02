@@ -1505,7 +1505,7 @@ void Bot::SetMoveTarget(edict_t* entity)
 // to be restarted over again
 int Bot::FindWaypoint(bool skipLag)
 {
-	if (skipLag && !m_isSlowThink && IsValidWaypoint(m_cachedWaypointIndex))
+	if (skipLag && !m_isSlowThink && g_waypoint->GetPath(m_cachedWaypointIndex) != nullptr)
 		return m_cachedWaypointIndex;
 
 	int busy = -1;
@@ -1515,9 +1515,13 @@ int Bot::FindWaypoint(bool skipLag)
 	int at;
 	for (at = 0; at < g_numWaypoints; at++)
 	{
-		if (m_team == TEAM_COUNTER && g_waypoint->GetPath(at)->flags & WAYPOINT_ZOMBIEONLY)
+		const Path* path = g_waypoint->GetPath(at);
+		if (path == nullptr)
 			continue;
-		else if (m_team == TEAM_TERRORIST && g_waypoint->GetPath(at)->flags & WAYPOINT_HUMANONLY)
+
+		if (m_team == TEAM_COUNTER && (path->flags & WAYPOINT_ZOMBIEONLY))
+			continue;
+		else if (m_team == TEAM_TERRORIST && (path->flags & WAYPOINT_HUMANONLY))
 			continue;
 
 		bool skip = at == m_currentWaypointIndex;
@@ -1531,7 +1535,8 @@ int Bot::FindWaypoint(bool skipLag)
 			continue;
 
 		// skip if isn't visible
-		if (!IsVisible(g_waypoint->GetPath(at)->origin, GetEntity()))
+		const Vector origin = path->origin;
+		if (!IsVisible(origin, GetEntity()))
 			continue;
 
 		// cts with hostages should not pick
@@ -1543,7 +1548,7 @@ int Bot::FindWaypoint(bool skipLag)
 			continue;
 
 		// ignore non-reacheable nodes...
-		if (!g_waypoint->IsNodeReachable(m_waypoint.origin, g_waypoint->GetPath(at)->origin))
+		if (!g_waypoint->IsNodeReachable(m_waypoint.origin, origin))
 			continue;
 
 		// check if node is already used by another bot...
@@ -1554,7 +1559,7 @@ int Bot::FindWaypoint(bool skipLag)
 		}
 
 		// if we're still here, find some close nodes
-		float distance = (pev->origin - g_waypoint->GetPath(at)->origin).GetLengthSquared();
+		float distance = (pev->origin - origin).GetLengthSquared();
 
 		if (distance < lessDist[0])
 		{
@@ -1736,7 +1741,7 @@ void Bot::SetWaypointOrigin(void)
 void Bot::GetValidWaypoint(void)
 {
 	bool needFindWaypont = false;
-	if (!IsValidWaypoint(m_currentWaypointIndex))
+	if (g_waypoint->GetPath(m_currentWaypointIndex) == nullptr)
 		needFindWaypont = true;
 	else if ((m_navTimeset + GetEstimatedReachTime() < engine->GetTime()))
 		needFindWaypont = true;
@@ -2621,19 +2626,20 @@ int Bot::GetCampAimingWaypoint(void)
 	if (!IsValidWaypoint(currentWay))
 		currentWay = g_waypoint->FindNearest(pev->origin);
 
-	int DangerWaypoint = -1;
 	for (int i = 0; i < g_numWaypoints; i++)
 	{
-		if (!IsValidWaypoint(i))
-			continue;
-
 		if (currentWay == i)
 			continue;
 
-		if (!IsVisible(g_waypoint->GetPath(i)->origin, GetEntity()))
+		const Path* path = g_waypoint->GetPath(i);
+		if (path == nullptr)
 			continue;
 
-		if ((g_waypoint->GetPath(i)->origin - pev->origin).GetLengthSquared() > SquaredF(512.0f))
+		const Vector origin = path->origin;
+		if (!IsVisible(origin, GetEntity()))
+			continue;
+
+		if ((origin - pev->origin).GetLengthSquared() > SquaredF(512.0f))
 			BestWaypoints.Push(i);
 		else
 			OkWaypoints.Push(i);

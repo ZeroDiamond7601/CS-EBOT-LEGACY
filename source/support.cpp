@@ -103,7 +103,7 @@ short FixedSigned16(float value, float scale)
 
 bool IsAlive(edict_t* ent)
 {
-	if (FNullEnt(ent))
+	if (FNullEnt(ent) || ent->free)
 		return false; // reliability check
 
 	return (ent->v.deadflag == DEAD_NO) && (ent->v.health > 0) && (ent->v.movetype != MOVETYPE_NOCLIP);
