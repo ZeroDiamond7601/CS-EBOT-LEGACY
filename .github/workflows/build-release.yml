@@ -1,11 +1,11 @@
-name: Build and release eBot R12
+name: Build and release eBot R13
 
 on:
   push:
-    branches: [R12-stability]
-    tags: ["R12-stability-v*"]
+    branches: [R13-stability]
+    tags: [R13, "R13-v*"]
   pull_request:
-    branches: [R12-stability]
+    branches: [R13-stability]
 
 permissions:
   contents: read
@@ -61,7 +61,8 @@ jobs:
         run: |
           call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars32.bat" || exit /b 1
           mkdir build\windows\obj || exit /b 1
-          cl /nologo /std:c++17 /DWIN32 /W4 /EHsc /MD /O2 /LD /Iinclude /Fobuild\windows\obj\ source\*.cpp /link /OUT:build\windows\ebot.dll /IMPLIB:build\windows\ebot.lib || exit /b 1
+          rc /nologo /i include /fo build\windows\obj\ebot.res include\ebot.rc || exit /b 1
+          cl /nologo /std:c++17 /DWIN32 /W4 /EHsc /MD /O2 /LD /Iinclude /Fobuild\windows\obj\ source\*.cpp build\windows\obj\ebot.res /link /OUT:build\windows\ebot.dll /IMPLIB:build\windows\ebot.lib || exit /b 1
           mkdir build\windows\asan || exit /b 1
           cl /nologo /std:c++17 /DWIN32 /W4 /EHsc /MD /fsanitize=address /Zi /Iinclude /Fobuild\windows\asan\ /Fdbuild\windows\asan\compile.pdb source\*.cpp tests\production_safety.cpp /link /INCREMENTAL:NO /OUT:build\windows\asan\production_safety.exe /IMPLIB:build\windows\asan\production_safety.lib || exit /b 1
           build\windows\asan\production_safety.exe || exit /b 1
@@ -73,7 +74,7 @@ jobs:
           if-no-files-found: error
 
   package:
-    name: Package the Legacy R12 archives
+    name: Package the Legacy R13 archives
     needs: [linux, windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -102,13 +103,17 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: legacy-r12-release
+          name: legacy-r13-release
           path: dist/*.zip
           if-no-files-found: error
 
   release:
     name: Publish the tagged release
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/R12-stability-v')
+    # The initial R13 promotion creates its release tag after the package passes.
+    if: >-
+      github.event_name == 'push' &&
+      (github.ref_type == 'tag' ||
+       (github.ref == 'refs/heads/R13-stability' && github.event.head_commit.message == 'Release eBot Legacy R13'))
     needs: package
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -117,14 +122,22 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: legacy-r12-release
+          name: legacy-r13-release
           path: dist
 
       - name: Publish the addon and source archives
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            dist/E-BOT.LEGACY.R12.zip dist/updated.source.code.zip \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
-            --title "E-Bot Legacy $GITHUB_REF_NAME"
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            tag="$GITHUB_REF_NAME"
+            tag_options=(--verify-tag)
+          else
+            tag=R13
+            tag_options=(--target "$GITHUB_SHA")
+          fi
+          gh release create "$tag" \
+            dist/E-BOT.LEGACY.R13.zip dist/updated.source.code.zip \
+            --repo "$GITHUB_REPOSITORY" "${tag_options[@]}" --generate-notes \
+            --notes "Install the addon ZIP using the original R12 folder layout. Both 32-bit builds and the Windows AddressSanitizer checks passed. Linux dedicated-server runtime validation is pending." \
+            --title "E-Bot Legacy $tag"

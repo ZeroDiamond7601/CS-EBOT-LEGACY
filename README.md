@@ -1,6 +1,6 @@
-# E-Bot Legacy R12
+# E-Bot Legacy R13
 
-E-Bot is a SyPB-based bot plugin for Counter-Strike 1.6, with support for standard play, deathmatch, and Zombie Mod. This fork's `R12-stability` branch builds on [EfeDursun125's Legacy R12 release](https://github.com/EfeDursun125/CS-EBOT-LEGACY/releases/tag/R12).
+E-Bot is a SyPB-based bot plugin for Counter-Strike 1.6, with support for standard play, deathmatch, and Zombie Mod. R13 carries forward the fixes and waypoint-free navigation from the fork's `R12-stability` branch. [Original Legacy R12 release](https://github.com/EfeDursun125/CS-EBOT-LEGACY/releases/tag/R12)
 
 ## What changed in this fork
 
@@ -28,7 +28,7 @@ Open `project/ebot.sln` in Visual Studio with the Windows SDK and C++ Clang tool
 ## Install with Metamod
 
 1. Install Metamod for your Counter-Strike server.
-2. For a fresh install, extract the `ebot/` folder from `E-BOT.LEGACY.R12.zip` into `cstrike/addons/`. For an existing install, replace the plugin binary in `cstrike/addons/ebot/dlls/` and keep your configs and waypoint files. [Releases](https://github.com/ZeroDiamond7601/CS-EBOT-LEGACY/releases)
+2. For a fresh install, extract the `ebot/` folder from `E-BOT.LEGACY.R13.zip` into `cstrike/addons/`. For an existing install, replace the plugin binary in `cstrike/addons/ebot/dlls/` and keep your configs and waypoint files. [Releases](https://github.com/ZeroDiamond7601/CS-EBOT-LEGACY/releases)
 3. Add the line for your operating system to `cstrike/addons/metamod/plugins.ini`.
 
 ```ini
@@ -36,11 +36,11 @@ linux addons/ebot/dlls/ebot.so
 win32 addons\ebot\dlls\ebot.dll
 ```
 
-Restart the server and run `meta list` to verify that eBot loaded.
+Restart the server and run `meta list` to verify that eBot loaded. `ebot_version` reports `1.07 R13`.
 
 ## Configuration
 
-For a fresh install, copy the full config to `cstrike/addons/ebot/ebot.cfg`. [R12-stability config](configs/ebot.cfg)
+The addon ZIP includes the full config at `ebot/ebot.cfg`. [R13 config](configs/ebot.cfg)
 
 If you already have a tuned config, merge the settings you want from the examples below and remove the retired `ebot_analyze_create_camp_waypoints` setting. Leave `ebot_password` empty if you do not use password-based admin access, or set a custom password on your server.
 
@@ -49,9 +49,9 @@ If you already have a tuned config, merge the settings you want from the example
 
 ## GitHub Actions and releases
 
-Pushes and pull requests for `R12-stability` build both 32-bit plugins, run the Windows AddressSanitizer checks, and upload both archives as workflow artifacts. Push a tag such as `R12-stability-v1` from this branch to publish the archives on GitHub Releases.
+Pushes and pull requests for `R13-stability` build both 32-bit plugins, run the Windows AddressSanitizer checks, and upload both archives as workflow artifacts. Push a tag such as `R13-v1` from this branch to publish a follow-up release.
 
-- `E-BOT.LEGACY.R12.zip` contains the original `ebot/` addon layout with both new binaries in `ebot/dlls/`, the updated `ebot.cfg`, and the bundled R12 configs and waypoints.
+- `E-BOT.LEGACY.R13.zip` follows the original R12 addon layout, with both binaries in `ebot/dlls/`, the updated `ebot.cfg`, and the bundled configs and waypoints.
 - `updated.source.code.zip` contains the `include/`, `project/`, and `source/` directories at the archive root, alongside the updated config, regression test source, README, and license.
 
 ## Verification

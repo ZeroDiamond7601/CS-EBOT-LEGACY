@@ -1,4 +1,4 @@
-"""Package the current binaries in the original Legacy R12 layout."""
+"""Package Legacy R13 using the original R12 addon layout."""
 
 from argparse import ArgumentParser
 from hashlib import sha256
@@ -48,7 +48,7 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     with (
         ZipFile(BytesIO(template)) as original,
-        ZipFile(args.output / "E-BOT.LEGACY.R12.zip", "w", ZIP_DEFLATED) as addon,
+        ZipFile(args.output / "E-BOT.LEGACY.R13.zip", "w", ZIP_DEFLATED) as addon,
     ):
         for entry in original.infolist():
             contents = replacements.get(entry.filename)
