@@ -1,6 +1,9 @@
 #ifndef __HALFLIFE1_INTERFACE__
 #define __HALFLIFE1_INTERFACE__
 
+#include <limits.h>
+#include <stdint.h>
+
 #ifdef _WIN32
 #pragma once
 #endif
@@ -57,22 +60,6 @@ typedef unsigned int uint;
 #define MULTIPLE_INHERITANCE
 #endif
 
-// Maximum and minimum representable values
-#define  INT8_MAX    SCHAR_MAX
-#define  INT16_MAX   SHRT_MAX
-#define  INT32_MAX   LONG_MAX
-#define  INT64_MAX  (((int64)~0) >> 1)
-
-#define  INT8_MIN    SCHAR_MIN
-#define  INT16_MIN   SHRT_MIN
-#define  INT32_MIN   LONG_MIN
-#define  INT64_MIN  (((int64)1) << 63)
-
-#define  UINT8_MAX  ((uint8)~0)
-#define  UINT16_MAX ((uint16)~0)
-#define  UINT32_MAX ((uint32)~0)
-#define  UINT64_MAX ((uint64)~0)
-
 #define  UINT8_MIN   0
 #define  UINT16_MIN  0
 #define  UINT32_MIN  0
@@ -105,7 +92,11 @@ typedef void* HINSTANCE;
 
 // Defines MAX_PATH
 #ifndef MAX_PATH
+#ifdef _WIN32
 #define MAX_PATH  260
+#else
+#define MAX_PATH PATH_MAX
+#endif
 #endif
 
 // Used to step into the debugger
@@ -1556,7 +1547,6 @@ typedef unsigned long ULONG;
 typedef uint8_t BYTE;
 typedef int BOOL;
 
-#define MAX_PATH PATH_MAX
 #include <limits.h>
 #include <stdarg.h>
 #endif //_WIN32
@@ -2093,7 +2083,9 @@ typedef int EOFFSET;
 typedef int BOOL;
 
 // In case this ever changes
+#ifndef M_PI
 #define M_PI 3.1415926
+#endif
 
    //
    // Conversion among the three types of "entity", including identity-conversions.

@@ -23,11 +23,86 @@
 //
 
 #include <core.h>
+#include <algorithm>
+#include <cmath>
 
 ConVar ebot_escape("ebot_zombie_escape_mode", "0");
 ConVar ebot_zp_use_grenade_percent("ebot_zm_use_grenade_percent", "10");
 ConVar ebot_zp_escape_distance("ebot_zm_escape_distance", "320");
 ConVar ebot_zombie_speed_factor("ebot_zombie_speed_factor", "0.54");
+// 0 normal clips, 1 supplied by a custom mode, 2 observe rapid replenishment.
+ConVar ebot_unlimited_clip("ebot_unlimited_clip", "2");
+
+bool Bot::UnlimitedClip(int id) const
+{
+	if (g_gameVersion == HALFLIFE || id <= 0 || id >= Const_MaxWeapons ||
+		!((WeaponBits_Primary | WeaponBits_Secondary) & (1u << id)))
+		return false;
+	const int mode = ebot_unlimited_clip.GetInt();
+	return mode == 1 || (mode == 2 && m_ammoInClip[id] > 0 &&
+		m_fire.feed[id].confirmedUntil > engine->GetTime());
+}
+
+bool Bot::LoadedGun(int id) const
+{
+	return id > 0 && id < Const_MaxWeapons && (m_ammoInClip[id] > 0 || UnlimitedClip(id));
+}
+
+bool Bot::AimReady(Vector& target)
+{
+	const float distance = (target - EyePosition()).GetLengthSquared();
+	m_fire.alignment = GetShootingConeDeviation(GetEntity(), &target);
+	m_fire.required = distance < SquaredF(256.0f) ? 0.90f :
+		distance < SquaredF(640.0f) ? 0.965f : 0.985f;
+	if (UsesSniper() && distance >= SquaredF(256.0f))
+		m_fire.required = 0.99f;
+	if (m_fire.alignment >= m_fire.required)
+		return true;
+	m_fire.reason = "lining up";
+	return false;
+}
+
+void Bot::TryFire(bool requested)
+{
+	if (!requested)
+		return;
+	if (m_shootTime > engine->GetTime())
+	{
+		m_fire.reason = "shot cooldown";
+		return;
+	}
+	FireWeapon();
+}
+
+// Called once per firing decision. Use elapsed time so rates do not depend on server FPS.
+float Bot::AutomaticDelay(float distanceSquared)
+{
+	const float now = engine->GetTime();
+	const bool unlimited = UnlimitedClip(m_currentWeapon);
+	const int clip = GetAmmoInClip();
+	const bool scarce = !unlimited && (clip <= 4 || (clip <= 9 && GetAmmo() <= 6));
+	const bool close = distanceSquared <= SquaredF(256.0f);
+	const bool longRange = distanceSquared > SquaredF(900.0f);
+	if (!ebot_smart_ammo.GetBool() || close ||
+		(!scarce && (unlimited || clip >= 10) && distanceSquared <= SquaredF(550.0f)))
+	{
+		m_fire.mode = "spray";
+		m_fire.burstStart = now;
+		return 0;
+	}
+	if (scarce || (longRange && !unlimited && clip < 10))
+	{
+		m_fire.mode = "tap";
+		return longRange ? 0.28f : 0.2f;
+	}
+	m_fire.mode = "burst";
+	if (now - m_fire.lastAttack > 0.18f || now < m_fire.burstStart)
+		m_fire.burstStart = now;
+	if (now - m_fire.burstStart < (longRange ? 0.09f : 0.19f))
+		return 0;
+	m_fire.burstStart = now;
+	return longRange ? 0.24f : 0.19f;
+}
 
 int Bot::GetNearbyFriendsNearPosition(Vector origin, float radius)
 {
@@ -82,17 +157,23 @@ int Bot::GetNearbyEnemiesNearPosition(Vector origin, float radius)
 
 void Bot::ResetCheckEnemy()
 {
-	int i;
-	edict_t* entity = nullptr;
-	m_checkEnemyNum = 0;
-	for (i = 0; i < checkEnemyNum; i++)
+	struct Candidate
 	{
-		m_allEnemy[i] = nullptr;
-		m_allEnemyDistance[i] = FLT_MAX;
-
-		m_checkEnemy[i] = nullptr;
-		m_checkEnemyDistance[i] = FLT_MAX;
-	}
+		edict_t* entity;
+		float distance;
+		float predictedDistance;
+		float score;
+	};
+	Candidate candidates[ARRAYSIZE_HLSDK(g_clients) + entityNum];
+	int count = 0;
+	const Vector predicted = pev->origin + pev->velocity * m_frameInterval;
+	const auto add = [&](edict_t* entity, const Vector& origin) {
+		const float distance = (pev->origin - origin).GetLengthSquared();
+		if (!std::isfinite(distance))
+			return;
+		const float predictedDistance = (predicted - GetEntityOrigin(entity)).GetLengthSquared2D();
+		candidates[count++] = {entity, distance, std::isfinite(predictedDistance) ? predictedDistance : FLT_MAX, ThreatScore(origin, distance)};
+	};
 
 	for (const auto& client : g_clients)
 	{
@@ -105,56 +186,35 @@ void Bot::ResetCheckEnemy()
 		if (!(client.flags & CFLAG_USED) || !(client.flags & CFLAG_ALIVE) || client.team == m_team)
 			continue;
 
-		entity = client.ent;
-
-		m_allEnemy[m_checkEnemyNum] = entity;
-		m_allEnemyDistance[m_checkEnemyNum] = (pev->origin - client.origin).GetLengthSquared();
-		m_checkEnemyNum++;
+		add(client.ent, client.origin);
 	}
 
-	for (i = 0; i < entityNum; i++)
+	for (int i = 0; i < entityNum; i++)
 	{
 		if (g_entityId[i] == -1 || g_entityAction[i] != 1 || m_team == g_entityTeam[i])
 			continue;
 
-		entity = GetTrackedEntity(i);
+		edict_t* entity = GetTrackedEntity(i);
 		if (FNullEnt(entity) || !IsAlive(entity) || entity->v.effects & EF_NODRAW || entity->v.takedamage == DAMAGE_NO)
 			continue;
 
-		m_allEnemy[m_checkEnemyNum] = entity;
-		m_allEnemyDistance[m_checkEnemyNum] = (pev->origin - GetEntityOrigin(entity)).GetLengthSquared();
-		m_checkEnemyNum++;
+		add(entity, GetEntityOrigin(entity));
 	}
 
-	for (i = 0; i < m_checkEnemyNum; i++)
+	m_checkEnemyNum = cmin(count, checkEnemyNum);
+	if (m_checkEnemyNum > 0)
 	{
-		for (int y = 0; y < checkEnemyNum; y++)
-		{
-			if (m_allEnemyDistance[i] > m_checkEnemyDistance[y])
-				continue;
-
-			if (m_allEnemyDistance[i] == m_checkEnemyDistance[y])
-			{
-				Vector myVec = pev->origin + pev->velocity * m_frameInterval;
-				if ((myVec - GetEntityOrigin(m_allEnemy[i])).GetLengthSquared2D() > (myVec - GetEntityOrigin(m_checkEnemy[y])).GetLengthSquared2D())
-					continue;
-			}
-
-			for (int z = m_checkEnemyNum - 1; z >= y; z--)
-			{
-				if (z == m_checkEnemyNum - 1 || m_checkEnemy[z] == nullptr)
-					continue;
-
-				m_checkEnemy[z + 1] = m_checkEnemy[z];
-				m_checkEnemyDistance[z + 1] = m_checkEnemyDistance[z];
-			}
-
-			m_checkEnemy[y] = m_allEnemy[i];
-			m_checkEnemyDistance[y] = m_allEnemyDistance[i];
-
-			break;
-		}
+		std::partial_sort(candidates, candidates + m_checkEnemyNum, candidates + count, [](const Candidate& a, const Candidate& b) {
+			return a.score == b.score ? a.predictedDistance < b.predictedDistance : a.score < b.score;
+		});
 	}
+	for (int i = 0; i < m_checkEnemyNum; ++i)
+	{
+		m_checkEnemy[i] = candidates[i].entity;
+		m_checkEnemyDistance[i] = candidates[i].distance;
+	}
+	std::fill(m_checkEnemy + m_checkEnemyNum, m_checkEnemy + checkEnemyNum, nullptr);
+	std::fill(m_checkEnemyDistance + m_checkEnemyNum, m_checkEnemyDistance + checkEnemyNum, FLT_MAX);
 }
 
 bool Bot::LookupEnemy(void)
@@ -490,10 +550,12 @@ bool Bot::IsFriendInLineOfFire(float distance)
 	if (g_gameVersion == HALFLIFE || !engine->IsFriendlyFireOn() || GetGameMode() == MODE_DM || GetGameMode() == MODE_NOTEAM)
 		return false;
 
-	MakeVectors(pev->v_angle);
-
+	const Vector start = EyePosition();
+	MakeVectors(pev->v_angle + pev->punchangle);
+	const Vector direction = g_pGlobals->v_forward;
+	const float range = csqrtf(cmaxf(distance, 0.0f));
 	TraceResult tr{};
-	TraceLine(EyePosition(), EyePosition() + distance * pev->v_angle.Normalize(), false, false, GetEntity(), &tr);
+	TraceLine(start, start + direction * range, false, false, GetEntity(), &tr);
 
 	if (!FNullEnt(tr.pHit))
 	{
@@ -525,10 +587,15 @@ bool Bot::IsFriendInLineOfFire(float distance)
 		if (!(client.flags & CFLAG_USED) || !(client.flags & CFLAG_ALIVE) || client.team != m_team || client.ent == GetEntity())
 			continue;
 
-		Vector origin = client.ent->v.origin;
-		float friendDistance = (origin - pev->origin).GetLengthSquared();
-
-		if (friendDistance <= distance && GetShootingConeDeviation(GetEntity(), &origin) > (friendDistance / (friendDistance + 1089.0f)))
+		if (client.ent->free || client.ent->serialnumber != client.serial)
+			continue;
+		const Vector offset = client.ent->v.origin - start;
+		const float along = offset | direction;
+		if (along <= 0 || along >= range)
+			continue;
+		const Vector miss = offset - direction * along;
+		if (miss.GetLengthSquared2D() < SquaredF(16.0f) &&
+			cabsf(miss.z) < ((client.ent->v.flags & FL_DUCKING) ? 18.0f : 36.0f))
 			return true;
 	}
 
@@ -611,23 +678,29 @@ bool Bot::IsShootableThruObstacle(edict_t* entity)
 bool Bot::DoFirePause(float distanceSquared)
 {
 	if (m_firePause > engine->GetTime())
+	{
+		m_fire.reason = "recoil recovery";
 		return true;
+	}
 
 	if ((m_aimFlags & AIM_ENEMY) && m_enemyOrigin != nullvec)
 	{
 		if (IsEnemyProtectedByShield(m_enemy) && GetShootingConeDeviation(GetEntity(), &m_enemyOrigin) > 0.92f)
+		{
+			m_fire.reason = "enemy shield";
 			return true;
+		}
 	}
 
 	const float angle = (cabsf(pev->punchangle.y) + cabsf(pev->punchangle.x)) * (Math::MATH_PI * 0.00277777777f);
 
 	// check if we need to compensate recoil
 	const float distance = csqrtf(distanceSquared);
-	if (ctanf(angle) * distance * 1.25f > g_skillTab[m_skill / 20].recoilAmount)
+	if (ctanf(angle) * distance * 1.25f > g_skillTab[cclamp(m_skill, 0, 100) / 20].recoilAmount &&
+		m_firePause <= engine->GetTime() - 0.2f)
 	{
-		if (m_firePause < (engine->GetTime() - 0.4))
-			m_firePause = engine->GetTime() + CRandomFloat(0.4f, (0.4f + 1.2f * ((100 - m_skill)) * 0.01f));
-
+		m_firePause = engine->GetTime() + cclampf(0.30f - 0.0015f * m_skill, 0.15f, 0.30f);
+		m_fire.reason = "recoil recovery";
 		return true;
 	}
 
@@ -639,31 +712,47 @@ bool Bot::DoFirePause(float distanceSquared)
 		m_moveSpeed = 0.0f;
 		m_strafeSpeed = 0.0f;
 
-		if (pev->speed >= pev->maxspeed && GetGameMode() != MODE_ZP)
+		if (pev->velocity.GetLengthSquared2D() > SquaredF(80.0f) && GetGameMode() != MODE_ZP)
 		{
-			m_firePause = engine->GetTime() + 0.1f;
-			return true;
+			if (m_fire.settlingWeapon != m_currentWeapon)
+			{
+				m_fire.settlingWeapon = m_currentWeapon;
+				m_fire.settleUntil = engine->GetTime() + 0.2f;
+			}
+			if (engine->GetTime() < m_fire.settleUntil)
+			{
+				m_fire.reason = "steadying sniper";
+				return true;
+			}
 		}
+		else
+			m_fire.settlingWeapon = 0;
 	}
 
 	return false;
 }
 
-// this function will return true if weapon was fired, false otherwise
-void Bot::FireWeapon(void)
+// Select a weapon and request an attack for this decision tick.
+void Bot::FireWeapon(float targetDistance)
 {
 	// if using grenade stop this
 	if (m_isUsingGrenade)
 	{
-		m_shootTime = engine->GetTime() + 0.25f;
+		m_fire.reason = "using grenade";
 		return;
 	}
 
-	float distance = (m_lookAt - pev->origin).GetLengthSquared(); // how far away is the enemy?
-
-	// or if friend in line of fire, stop this too but do not update shoot time
-	if (!FNullEnt(m_enemy) && IsFriendInLineOfFire(distance))
+	const float distance = targetDistance >= 0.0f ? SquaredF(targetDistance) : (m_lookAt - EyePosition()).GetLengthSquared();
+	if (!std::isfinite(distance))
+	{
+		m_fire.reason = "invalid aim";
 		return;
+	}
+	if (IsFriendInLineOfFire(distance))
+	{
+		m_fire.reason = "friendly in line";
+		return;
+	}
 
 	int melee = g_gameVersion == HALFLIFE ? WEAPON_CROWBAR : WEAPON_KNIFE;
 
@@ -673,16 +762,35 @@ void Bot::FireWeapon(void)
 	edict_t* enemy = m_enemy;
 
 	int selectId = melee, selectIndex = 0, chosenWeaponIndex = 0;
+	int loadedFallback = 0;
 	int weapons = pev->weapons;
 
 	if (m_isZombieBot || ebot_knifemode.GetBool())
 		goto WeaponSelectEnd;
-	else if (!FNullEnt(enemy) && ChanceOf(m_skill) && !IsZombieEntity(enemy) && IsOnAttackDistance(enemy, 128.0f) && (enemy->v.health <= 30 || pev->health > enemy->v.health) && !IsOnLadder() && !IsGroupOfEnemies(pev->origin))
+	else if (g_gameVersion != HALFLIFE && !m_isReloading && !m_emergencyWeapon &&
+		((WeaponBits_Primary | WeaponBits_Secondary) & (1u << m_currentWeapon)) &&
+		!LoadedGun(m_currentWeapon) && ReloadThreat() && SwitchToLoadedGun(WeaponBits_Primary | WeaponBits_Secondary))
+		return;
+	else if (!m_isReloading && !FNullEnt(enemy) && m_currentWeapon == melee &&
+		!IsZombieEntity(enemy) && IsOnAttackDistance(enemy, 64.0f) && ChanceOf(m_skill) &&
+		(enemy->v.health <= 30 || pev->health > enemy->v.health) && !IsOnLadder() && !IsGroupOfEnemies(pev->origin))
 		goto WeaponSelectEnd;
 
-	// loop through all the weapons until terminator is found...
+	if (m_isReloading && g_gameVersion != HALFLIFE)
+	{
+		m_fire.reason = "reloading";
+		return;
+	}
+
+	if (m_emergencyWeapon && (!ReloadThreat() || !LoadedGun(m_emergencyWeapon) ||
+		!(weapons & (1u << m_emergencyWeapon)) ||
+		(pev->waterlevel == 3 && (g_weaponDefs[m_emergencyWeapon].flags & ITEM_FLAG_NOFIREUNDERWATER))))
+		m_emergencyWeapon = 0;
+
 	for (; selectTab[selectIndex].id; ++selectIndex)
 	{
+		if (m_emergencyWeapon && selectTab[selectIndex].id != m_emergencyWeapon)
+			continue;
 		// is the bot carrying this weapon?
 		if (weapons & (1 << selectTab[selectIndex].id))
 		{
@@ -699,11 +807,27 @@ void Bot::FireWeapon(void)
 						chosenWeaponIndex = selectIndex;
 
 			}
-			else if ((m_ammoInClip[selectTab[selectIndex].id] > 0) && !IsWeaponBadInDistance(selectIndex, distance))
-				chosenWeaponIndex = selectIndex;
+			else if (LoadedGun(selectTab[selectIndex].id))
+			{
+				loadedFallback = selectIndex;
+				if (m_emergencyWeapon || !IsWeaponBadInDistance(selectIndex, distance))
+					chosenWeaponIndex = selectIndex;
+			}
 		}
 	}
 
+	// Keep an effective loaded gun during a fight instead of repeatedly drawing another.
+	if (g_gameVersion != HALFLIFE && !m_emergencyWeapon && (ReloadThreat() || HasLiveBreakable()))
+		for (int i = 1; selectTab[i].id; ++i)
+			if (selectTab[i].id == m_currentWeapon && (weapons & (1u << m_currentWeapon)) &&
+				LoadedGun(m_currentWeapon) && !IsWeaponBadInDistance(i, distance) &&
+				!(pev->waterlevel == 3 && (g_weaponDefs[m_currentWeapon].flags & ITEM_FLAG_NOFIREUNDERWATER)))
+			{
+				chosenWeaponIndex = i;
+				break;
+			}
+	if (!chosenWeaponIndex && loadedFallback)
+		chosenWeaponIndex = loadedFallback;
 	selectId = selectTab[chosenWeaponIndex].id;
 
 	// if no available weapon...
@@ -717,24 +841,25 @@ void Bot::FireWeapon(void)
 			int id = selectTab[selectIndex].id;
 
 			// is the bot carrying this weapon?
-			if (weapons & (1 << id))
+			if (id != melee && (weapons & (1u << id)))
 			{
 				// cannot be used in water...
 				if (pev->waterlevel == 3 && g_weaponDefs[id].flags & ITEM_FLAG_NOFIREUNDERWATER)
 					continue;
 
 				const int ammo = g_weaponDefs[id].ammo1;
-				if (ammo >= 0 && ammo < MAX_AMMO_SLOTS && m_ammo[ammo] >= selectTab[selectIndex].minPrimaryAmmo)
+				if (ammo >= 0 && ammo < MAX_AMMO_SLOTS && m_ammo[ammo] > 0)
 				{
 					// available ammo found, reload weapon
-					if (m_reloadState == RSTATE_NONE || m_reloadCheckTime > engine->GetTime() || GetCurrentTaskID() != TASK_ESCAPEFROMBOMB)
+					if (GetCurrentTaskID() != TASK_ESCAPEFROMBOMB && !m_isReloading)
 					{
-						m_isReloading = true;
+						if (m_reloadState == RSTATE_NONE)
+							RadioMessage(Radio_NeedBackup);
 						m_reloadState = RSTATE_PRIMARY;
 						m_reloadCheckTime = engine->GetTime();
 						m_fearLevel = 1.0f;
-						RadioMessage(Radio_NeedBackup);
 					}
+					m_fire.reason = "empty clip";
 					return;
 				}
 			}
@@ -751,16 +876,12 @@ WeaponSelectEnd:
 		m_reloadCheckTime = engine->GetTime() + 5.0f;
 	}
 
-	if (IsZombieMode() && m_currentWeapon == melee && selectId != melee && !m_isZombieBot)
-	{
-		m_reloadState = RSTATE_PRIMARY;
-		m_reloadCheckTime = engine->GetTime() + 2.5f;
-		return;
-	}
 
 	if (m_currentWeapon != selectId)
 	{
-		SelectWeaponByName(g_weaponDefs[selectId].className);
+		m_fire.reason = "drawing weapon";
+		SelectWeaponByName(selectTab[chosenWeaponIndex].id == selectId ?
+			selectTab[chosenWeaponIndex].weaponName : g_weaponDefs[selectId].className);
 
 		// reset burst fire variables
 		m_firePause = 0.0f;
@@ -822,11 +943,14 @@ WeaponSelectEnd:
 		m_zoomCheckTime = engine->GetTime();
 	}
 
-	// need to care for burst fire?
+	m_fire.mode = selectId == melee ? "melee" : selectTab[chosenWeaponIndex].primaryFireHold ? "spray" : "single";
 	if (g_gameVersion == HALFLIFE || distance < SquaredF(256.0f) || m_blindTime > engine->GetTime())
 	{
 		if (selectId == melee)
-			KnifeAttack();
+		{
+			m_fire.reason = KnifeAttack() ? "melee attack" : "outside melee range";
+			return;
+		}
 		else
 		{
 			if (selectTab[chosenWeaponIndex].primaryFireHold) // if automatic weapon, just press attack
@@ -854,10 +978,9 @@ WeaponSelectEnd:
 		// don't attack with knife over long distance
 		if (selectId == melee)
 		{
-			KnifeAttack();
+			m_fire.reason = KnifeAttack() ? "melee attack" : "outside melee range";
 			return;
 		}
-
 		float delayTime = 0.0f;
 		if (selectTab[chosenWeaponIndex].primaryFireHold)
 		{
@@ -898,8 +1021,17 @@ WeaponSelectEnd:
 			}
 		}
 
+		if (selectTab[chosenWeaponIndex].primaryFireHold)
+			delayTime = cmaxf(delayTime, AutomaticDelay(distance));
 		m_shootTime = engine->GetTime() + delayTime;
 	}
+	if (pev->button & IN_ATTACK)
+	{
+		m_fire.lastAttack = engine->GetTime();
+		m_fire.reason = "attack requested";
+	}
+	else
+		m_fire.reason = "trigger release";
 }
 
 bool Bot::KnifeAttack(float attackDistance)
@@ -912,7 +1044,7 @@ bool Bot::KnifeAttack(float attackDistance)
 		distance = (pev->origin - m_enemyOrigin).GetLengthSquared();
 	}
 
-	if (!FNullEnt(m_breakableEntity))
+	if (HasLiveBreakable())
 	{
 		if (m_breakable == nullvec)
 			m_breakable = GetEntityOrigin(m_breakableEntity);
@@ -933,10 +1065,12 @@ bool Bot::KnifeAttack(float attackDistance)
 	if (attackDistance != 0.0f)
 		kad1 = attackDistance;
 
+	const bool localBreakable = m_localNavigation.active && entity == m_breakableEntity;
+	const float breakableRange = localBreakable ? (EyePosition() - m_breakable).GetLengthSquared() : 0.0f;
 	int kaMode = 0;
-	if (IsOnAttackDistance(entity, kad1))
+	if (localBreakable ? breakableRange < SquaredF(kad1) : IsOnAttackDistance(entity, kad1))
 		kaMode = 1;
-	if (IsOnAttackDistance(entity, kad2))
+	if (localBreakable ? breakableRange < SquaredF(kad2) : IsOnAttackDistance(entity, kad2))
 		kaMode += 2;
 
 	if (kaMode > 0)
@@ -1023,47 +1157,11 @@ void Bot::FocusEnemy(void)
 	m_lookAt = GetAimPosition();
 
 	if (m_enemySurpriseTime > engine->GetTime())
+	{
+		m_fire.reason = "reaction delay";
 		return;
-
-	const float distance = (m_lookAt - EyePosition()).GetLengthSquared();  // how far away is the enemy scum?
-
-	if (distance < SquaredF(128.0f))
-	{
-		if (m_currentWeapon == WEAPON_KNIFE)
-		{
-			if (IsOnAttackDistance(m_enemy, 64.0f))
-				m_wantsToFire = true;
-		}
-		else
-			m_wantsToFire = true;
 	}
-	else
-	{
-		if (m_currentWeapon == WEAPON_KNIFE)
-			m_wantsToFire = true;
-		else
-		{
-			const float dot = GetShootingConeDeviation(GetEntity(), &m_enemyOrigin);
-
-			if (dot < 0.90f)
-				m_wantsToFire = false;
-			else
-			{
-				const float enemyDot = GetShootingConeDeviation(m_enemy, &pev->origin);
-
-				// enemy faces bot?
-				if (enemyDot >= 0.90f)
-					m_wantsToFire = true;
-				else
-				{
-					if (dot > 0.99f)
-						m_wantsToFire = true;
-					else
-						m_wantsToFire = false;
-				}
-			}
-		}
-	}
+	m_wantsToFire = AimReady(m_lookAt);
 }
 
 void Bot::CombatFight(void)
@@ -1107,7 +1205,11 @@ void Bot::CombatFight(void)
 		else if (!m_isSlowThink)
 			pev->button |= IN_ATTACK;
 
-		m_destOrigin = m_enemyOrigin + m_enemy->v.velocity * ebot_zombie_speed_factor.GetFloat();
+		const float lead = ebot_zombie_speed_factor.GetFloat();
+		m_destOrigin = m_enemyOrigin + (ebot_prediction.GetBool() ?
+			PredictedOffset(m_enemy->v.velocity.SkipZ(), cminf(lead,
+				(m_enemyOrigin - pev->origin).GetLength2D() / cmaxf(pev->maxspeed, 1.0f)), 160.0f) :
+			m_enemy->v.velocity * lead);
 
 		if (!(pev->flags & FL_DUCKING))
 			m_waypointOrigin = m_destOrigin;
@@ -1121,7 +1223,7 @@ void Bot::CombatFight(void)
 		const bool enemyIsZombie = IsZombieEntity(m_enemy);
 
 		const Vector enemyVel = m_enemy->v.velocity;
-		float baseDistance = ebot_zp_escape_distance.GetFloat() + cabsf(m_enemy->v.speed);
+		float baseDistance = ProfileDistance(ebot_zp_escape_distance.GetFloat() + cabsf(m_enemy->v.speed));
 
 		Vector myVec = pev->origin + pev->velocity * m_frameInterval;
 
@@ -1133,7 +1235,8 @@ void Bot::CombatFight(void)
 					baseDistance = -1.0f;
 			}
 
-			const Vector destOrigin = m_enemyOrigin + enemyVel * m_frameInterval;
+			const Vector destOrigin = m_enemyOrigin + (ebot_prediction.GetBool() ?
+				PredictedOffset(enemyVel, 0.22f, 72.0f) : enemyVel * m_frameInterval);
 			const float distance = (myVec - destOrigin).GetLengthSquared();
 			if (m_isSlowThink && distance <= SquaredF(768.0f) && m_enemy->v.health > 100 && ChanceOf(ebot_zp_use_grenade_percent.GetInt()) && m_enemy->v.velocity.GetLengthSquared() > SquaredF(10.0f))
 			{
@@ -1153,7 +1256,8 @@ void Bot::CombatFight(void)
 				}
 			}
 
-			if (baseDistance > 0.0f && distance < SquaredF(baseDistance))
+			if ((baseDistance > 0.0f && distance < SquaredF(baseDistance)) ||
+				(m_isReloading && ClosingDuringReload(destOrigin - myVec)))
 			{
 				DeleteSearchNodes();
 				m_destOrigin = destOrigin;
@@ -1222,6 +1326,17 @@ void Bot::CombatFight(void)
 		if (pev->button & IN_DUCK)
 			pev->button &= ~IN_DUCK;
 
+		if (m_isReloading && IsOnFloor() && !IsOnLadder() && !IsInWater())
+		{
+			MakeVectors(m_moveAngles);
+			const Vector retreat = g_pGlobals->v_forward * m_moveSpeed + g_pGlobals->v_right * m_strafeSpeed;
+			if (IsDeadlyDrop(pev->origin + retreat * 0.2f + pev->velocity * m_frameInterval))
+			{
+				m_moveSpeed = 0.0f;
+				m_strafeSpeed = 0.0f;
+				pev->button &= ~IN_JUMP;
+			}
+		}
 		IgnoreCollisionShortly();
 
 		return;
@@ -1612,7 +1727,7 @@ void Bot::SelectKnife(void)
 		return;
 	}
 
-	if (task == TASK_BLINDED)
+	if ((!ebot_knifemode.GetBool() && !FNullEnt(m_enemy) && LoadedGun(m_currentWeapon)) || task == TASK_BLINDED)
 		return;
 
 	if (task == TASK_CAMP)
@@ -1641,20 +1756,23 @@ void Bot::SelectKnife(void)
 	SelectWeaponByName("weapon_knife");
 }
 
-void Bot::SelectBestWeapon(void)
+void Bot::SelectBestWeapon(bool force)
 {
-	if (!m_isSlowThink)
+	if (!force && (!m_isSlowThink || (g_gameVersion != HALFLIFE &&
+		(ReloadThreat() || HasLiveBreakable()) && ((WeaponBits_Primary | WeaponBits_Secondary) & (1u << m_currentWeapon)) &&
+		LoadedGun(m_currentWeapon))))
 		return;
 
-	// never change weapon while reloading if theres no enemy
-	if (FNullEnt(m_enemy) && m_isReloading)
+	// Leave reload interruptions and emergency weapon selection to combat logic.
+	if (m_isReloading || (m_emergencyWeapon && ReloadThreat() &&
+		LoadedGun(m_emergencyWeapon) && (pev->weapons & (1u << m_emergencyWeapon))))
 		return;
 
 	if (g_gameVersion != HALFLIFE)
 	{
 		if (!IsZombieMode())
 		{
-			if (m_numEnemiesLeft <= 0)
+			if (m_numEnemiesLeft <= 0 && !ReloadThreat() && !HasLiveBreakable())
 			{
 				if (m_currentWeapon != WEAPON_KNIFE)
 					SelectWeaponByName("weapon_knife");
@@ -1663,14 +1781,9 @@ void Bot::SelectBestWeapon(void)
 				return;
 			}
 
-			if (!FNullEnt(m_enemy) && GetCurrentTaskID() == TASK_FIGHTENEMY && (pev->origin - m_enemyOrigin).GetLengthSquared() <= SquaredF(96.0f))
-			{
-				if (m_currentWeapon != WEAPON_KNIFE)
-					SelectWeaponByName("weapon_knife");
-
-				m_weaponSelectDelay = engine->GetTime() + 3.0f;
+			if (m_currentWeapon == WEAPON_KNIFE && !FNullEnt(m_enemy) && GetCurrentTaskID() == TASK_FIGHTENEMY &&
+				IsOnAttackDistance(m_enemy, 64.0f))
 				return;
-			}
 		}
 	}
 
@@ -1704,13 +1817,13 @@ void Bot::SelectBestWeapon(void)
 				// dont be fool
 				if (m_isReloading)
 					ammoLeft = false;
-				else if (GetAmmoInClip() > 0)
+				else if (LoadedGun(id))
 					ammoLeft = true;
 			}
 			else
 			{
 				const int ammo = g_weaponDefs[id].ammo1;
-				ammoLeft = ammo >= 0 && ammo < MAX_AMMO_SLOTS && m_ammo[ammo] > 0;
+				ammoLeft = LoadedGun(id) || (!ReloadThreat() && ammo >= 0 && ammo < MAX_AMMO_SLOTS && m_ammo[ammo] > 0);
 			}
 
 			if (ammoLeft)
@@ -1735,6 +1848,11 @@ void Bot::SelectBestWeapon(void)
 
 void Bot::SelectPistol(void)
 {
+	if (m_isReloading && ReloadThreat())
+	{
+		SwitchToLoadedGun(WeaponBits_Secondary);
+		return;
+	}
 	if (!m_isSlowThink)
 		return;
 
@@ -1838,7 +1956,7 @@ void Bot::CommandTeam(void)
 
 bool Bot::IsGroupOfEnemies(Vector location, int numEnemies, float radius)
 {
-	if (m_numEnemiesLeft <= 0)
+	if (m_numEnemiesLeft <= 0 && !ReloadThreat() && !HasLiveBreakable())
 		return false;
 
 	if (location == nullvec)
@@ -1868,68 +1986,197 @@ bool Bot::IsGroupOfEnemies(Vector location, int numEnemies, float radius)
 	return false;
 }
 
+void Bot::UpdateWeapon(int id, int clip, bool active)
+{
+	if (id < 0 || id >= Const_MaxWeapons)
+		return;
+	const float now = engine->GetTime();
+	auto& feed = m_fire.feed[id];
+	if (active && id == m_currentWeapon && !m_isReloading && ebot_unlimited_clip.GetInt() == 2 &&
+		((pev->button | pev->oldbuttons) & IN_ATTACK) && clip >= 0 && clip < 255)
+	{
+		// Count actual spend/refill cycles, never repeated identical HUD messages.
+		if (clip < m_ammoInClip[id])
+		{
+			if (now - feed.spentAt > 1.0f)
+				feed.refills = 0;
+			feed.before = m_ammoInClip[id];
+			feed.reserve = GetAmmo();
+			feed.spentAt = now;
+			if (!clip)
+				feed.confirmedUntil = 0;
+		}
+		else if (clip > m_ammoInClip[id] && feed.before > 0 && clip >= feed.before &&
+			now >= feed.spentAt && now - feed.spentAt <= 0.25f && feed.reserve == GetAmmo())
+		{
+			feed.before = 0;
+			feed.refills = cmin(3, feed.refills + 1);
+			if (feed.refills == 3)
+				feed.confirmedUntil = now + 2.0f;
+		}
+	}
+	else if (active && (m_isReloading || id != m_currentWeapon))
+		feed = FireState::Feed{};
+	if (active)
+	{
+		if (m_isReloading && (id != m_currentWeapon || clip != m_ammoInClip[id]))
+		{
+			m_reloadEvent = id == m_currentWeapon && clip > m_ammoInClip[id] ? 3 : 2;
+			m_isReloading = false;
+			m_reloadState = RSTATE_NONE;
+			m_reloadCheckTime = engine->GetTime() + 0.25f;
+		}
+		if (id != m_currentWeapon)
+		{
+			m_firePause = m_shootTime = m_fire.burstStart = m_fire.lastAttack = 0;
+			m_fire.settlingWeapon = 0;
+		}
+		m_currentWeapon = id;
+	}
+	m_ammoInClip[id] = clip;
+}
+
+bool Bot::ReloadThreat() const
+{
+	return !FNullEnt(m_enemy) || (m_states & (STATE_SEEINGENEMY | STATE_HEARENEMY)) ||
+		(m_seeEnemyTime > 0.0f && m_seeEnemyTime + 5.0f > engine->GetTime());
+}
+
+bool Bot::ClosingDuringReload(const Vector& offset) const
+{
+	if (offset.GetLengthSquared() < SquaredF(256.0f))
+		return true;
+	// Project relative motion over a short retreat window.
+	const float closing = (pev->velocity - m_enemy->v.velocity) | offset.Normalize();
+	return closing > 0.0f && offset.GetLengthSquared() < SquaredF(112.0f + closing * 2.0f);
+}
+
+bool Bot::SwitchToLoadedGun(int mask)
+{
+	if (g_gameVersion == HALFLIFE || m_isZombieBot || ebot_knifemode.GetBool())
+		return false;
+	int best = -1, bestScore = -1;
+	for (int i = 0; g_weaponSelect[i].id; ++i)
+	{
+		const int id = g_weaponSelect[i].id;
+		if (id <= 0 || id >= Const_MaxWeapons || id == m_currentWeapon || !(pev->weapons & mask & (1u << id)) || !LoadedGun(id) ||
+			(pev->waterlevel == 3 && (g_weaponDefs[id].flags & ITEM_FLAG_NOFIREUNDERWATER)))
+			continue;
+		int score = UnlimitedClip(id) ? 16 : cmin(m_ammoInClip[id], 12);
+		if (WeaponBits_Primary & (1u << id))
+			score += 3;
+		if (!FNullEnt(m_enemy) && IsWeaponBadInDistance(i, (m_enemy->v.origin - pev->origin).GetLengthSquared()))
+			score -= 6;
+		if (best < 0 || score > bestScore)
+		{
+			best = i;
+			bestScore = score;
+		}
+		if (!ebot_smart_ammo.GetBool())
+			break;
+	}
+	if (best >= 0)
+	{
+		if (m_isReloading)
+			m_reloadEvent = 2;
+		m_isReloading = false;
+		m_reloadState = RSTATE_NONE;
+		m_fire.reason = "switch to loaded gun";
+		m_emergencyWeapon = g_weaponSelect[best].id;
+		m_reloadCheckTime = engine->GetTime() + 5.0f;
+		pev->button &= ~(IN_ATTACK | IN_RELOAD);
+		SelectWeaponByName(g_weaponSelect[best].weaponName);
+		return true;
+	}
+	return false;
+}
+
 void Bot::CheckReload(void)
 {
-	// check the reload state
-	if (GetCurrentTaskID() == TASK_ESCAPEFROMBOMB || GetCurrentTaskID() == TASK_PLANTBOMB || GetCurrentTaskID() == TASK_DEFUSEBOMB || GetCurrentTaskID() == TASK_PICKUPITEM || GetCurrentTaskID() == TASK_THROWFBGRENADE || GetCurrentTaskID() == TASK_THROWSMGRENADE || m_isUsingGrenade)
+	const float now = engine->GetTime();
+	const auto task = GetCurrentTaskID();
+	if (task == TASK_ESCAPEFROMBOMB || task == TASK_PLANTBOMB || task == TASK_DEFUSEBOMB ||
+		task == TASK_PICKUPITEM || task == TASK_THROWFBGRENADE || task == TASK_THROWSMGRENADE ||
+		task == TASK_THROWHEGRENADE || task == TASK_THROWFLARE || UnlimitedClip(m_currentWeapon) ||
+		m_isUsingGrenade || m_isZombieBot || ebot_knifemode.GetBool())
 	{
 		m_reloadState = RSTATE_NONE;
+		if (m_isReloading)
+			m_reloadEvent = 2;
+		m_isReloading = false;
 		return;
 	}
 
-	m_isReloading = false;    // update reloading status
-	m_reloadCheckTime = engine->GetTime() + 5.0f;
-
-	if (m_reloadState != RSTATE_NONE)
+	const bool danger = ReloadThreat();
+	if (m_isReloading)
 	{
-		int weapons = pev->weapons;
-
-		if (m_reloadState == RSTATE_PRIMARY)
-			weapons &= WeaponBits_Primary;
-		else if (m_reloadState == RSTATE_SECONDARY)
-			weapons &= WeaponBits_Secondary;
-
-		if (weapons == 0)
-		{
-			m_reloadState++;
-
-			if (m_reloadState > RSTATE_SECONDARY)
-				m_reloadState = RSTATE_NONE;
-
+		if (danger && SwitchToLoadedGun(WeaponBits_Primary | WeaponBits_Secondary))
 			return;
-		}
-
-		int weaponIndex = -1;
-		int maxClip = CheckMaxClip(weapons, &weaponIndex);
-
-		if (weaponIndex >= 0 && m_ammoInClip[weaponIndex] < maxClip * 0.8f && g_weaponDefs[weaponIndex].ammo1 >= 0 && g_weaponDefs[weaponIndex].ammo1 < MAX_AMMO_SLOTS && m_ammo[g_weaponDefs[weaponIndex].ammo1] > 0)
-		{
-			if (m_currentWeapon != weaponIndex)
-				SelectWeaponByName(g_weaponDefs[weaponIndex].className);
-
-			pev->button &= ~IN_ATTACK;
-
-			if ((pev->oldbuttons & IN_RELOAD) == RSTATE_NONE)
-				pev->button |= IN_RELOAD; // press reload button
-
-			m_isReloading = true;
-		}
-		else
-		{
-			// if we have enemy don't reload next weapon
-			if ((m_states & (STATE_SEEINGENEMY | STATE_HEARENEMY)) || m_seeEnemyTime + 5.0f > engine->GetTime())
-			{
-				m_reloadState = RSTATE_NONE;
-				return;
-			}
-			m_reloadState++;
-
-			if (m_reloadState > RSTATE_SECONDARY)
-				m_reloadState = RSTATE_NONE;
-
+		// A partial clip can request fire after 0.5 seconds. The game enforces the reload lock.
+		const bool retry = danger && LoadedGun(m_currentWeapon) && now >= m_fire.reloadStarted + 0.5f;
+		if (now < m_reloadCheckTime && !retry)
 			return;
-		}
+		// Recover if the game rejected the command or no CurWeapon update arrived.
+		m_reloadEvent = 2;
+		m_isReloading = false;
 	}
+
+	m_reloadCheckTime = now + 5.0f;
+	if (m_reloadState == RSTATE_NONE)
+		return;
+
+	const int guns = WeaponBits_Primary | WeaponBits_Secondary;
+	const bool loaded = (guns & (1u << m_currentWeapon)) && GetAmmoInClip() > 0;
+	if (danger && !loaded && SwitchToLoadedGun(guns))
+		return;
+	if (danger && loaded)
+	{
+		m_reloadCheckTime = now + 0.5f;
+		return;
+	}
+
+	// In combat reload the equipped empty gun first, avoiding a weapon draw.
+	// Out of combat restore the primary before topping up the sidearm.
+	const bool pistolFirst = danger && (WeaponBits_Secondary & (1u << m_currentWeapon));
+	for (int pass = 0; pass < 2; ++pass)
+	{
+		const bool pistol = (pass == 0) == pistolFirst;
+		const int mask = pistol ? WeaponBits_Secondary : WeaponBits_Primary;
+		int id = -1;
+		const int capacity = CheckMaxClip(pev->weapons & mask, &id);
+		if (id < 0 || capacity <= 0 || UnlimitedClip(id))
+			continue;
+		const int ammo = g_weaponDefs[id].ammo1;
+		if (ammo < 0 || ammo >= MAX_AMMO_SLOTS || m_ammo[ammo] <= 0 ||
+			m_ammoInClip[id] >= capacity * 0.8f)
+			continue;
+
+		if (danger && m_ammoInClip[id] > 0)
+		{
+			m_reloadCheckTime = now + 0.5f;
+			return;
+		}
+		m_reloadState = pistol ? RSTATE_SECONDARY : RSTATE_PRIMARY;
+		if (m_currentWeapon != id)
+		{
+			m_reloadCheckTime = now + 0.25f;
+			SelectWeaponByName(g_weaponDefs[id].className);
+			return;
+		}
+		pev->button &= ~IN_ATTACK;
+		if (pev->oldbuttons & IN_RELOAD)
+		{
+			m_reloadCheckTime = now + 0.1f;
+			return;
+		}
+		pev->button |= IN_RELOAD;
+		m_reloadEvent = 1;
+		m_fire.reloadStarted = now;
+		m_fire.reason = "reload requested";
+		m_isReloading = true;
+		return;
+	}
+	m_reloadState = RSTATE_NONE;
 }
 
 int Bot::CheckMaxClip(int weaponId, int* weaponIndex)
@@ -1937,7 +2184,7 @@ int Bot::CheckMaxClip(int weaponId, int* weaponIndex)
 	int maxClip = -1;
 	for (int i = 1; i < Const_MaxWeapons; i++)
 	{
-		if (weaponId & (1 << i))
+		if (static_cast<unsigned>(weaponId) & (1u << i))
 		{
 			*weaponIndex = i;
 			break;

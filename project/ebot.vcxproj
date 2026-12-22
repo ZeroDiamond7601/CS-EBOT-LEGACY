@@ -258,9 +258,10 @@
     </Manifest>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <ClCompile Include="..\source\basecode.cpp">
-      <RuntimeLibrary Condition="'$(Configuration)|$(Platform)'=='EBOT_Release|Win32'">MultiThreadedDLL</RuntimeLibrary>
-    </ClCompile>
+    <ClCompile Include="..\source\amxx_api.cpp" />
+    <ClCompile Include="..\source\navigation_tools.cpp" />
+    <ClCompile Include="..\source\awareness.cpp" />
+    <ClCompile Include="..\source\basecode.cpp" />
     <ClCompile Include="..\source\callbacks.cpp" />
     <ClCompile Include="..\source\chatlib.cpp" />
     <ClCompile Include="..\source\clib.cpp" />
@@ -270,6 +271,7 @@
     <ClCompile Include="..\source\globals.cpp" />
     <ClCompile Include="..\source\interface.cpp" />
     <ClCompile Include="..\source\local_navigation.cpp" />
+    <ClCompile Include="..\source\map_lasers.cpp" />
     <ClCompile Include="..\source\navigate.cpp" />
     <ClCompile Include="..\source\netmsg.cpp" />
     <ClCompile Include="..\source\precomp.cpp">

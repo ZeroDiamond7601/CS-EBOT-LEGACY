@@ -24,8 +24,10 @@
 
 #include <core.h>
 #include <cmath>
+#include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <utility>
 #ifndef PLATFORM_WIN32
@@ -38,6 +40,8 @@ extern char** environ;
 #endif
 
 ConVar ebot_analyze_distance("ebot_analyze_distance", "40");
+ConVar ebot_analyze_optimize_open("ebot_analyze_optimize_open", "0");
+ConVar ebot_analyze_optimize_spacing("ebot_analyze_optimize_spacing", "0");
 ConVar ebot_analyze_disable_fall_connections("ebot_analyze_disable_fall_connections", "0");
 ConVar ebot_analyze_max_jump_height("ebot_analyze_max_jump_height", "62");
 ConVar ebot_use_old_analyzer("ebot_use_old_analyzer", "0");
@@ -56,11 +60,15 @@ void Waypoint::Initialize(void)
     ClearGraph();
     m_loadStatus = LoadStatus{};
     m_analysisResult = "not run";
+    m_sgdMenuHoldStart = 0.0f;
+    m_sgdMenuHandled = false;
 }
 
 void Waypoint::ClearGraph(void)
 {
     CancelAnalysis();
+    CancelEditDraft();
+    ++m_activeGraphRevision;
     for (auto& path : m_activePaths)
     {
         delete path;
@@ -79,6 +87,8 @@ void Waypoint::RefreshNavigation(void)
     if (m_paths != m_activePaths)
         return;
 
+    CancelEditDraft();
+    ++m_activeGraphRevision;
     if (g_analyzewaypoints)
         CancelAnalysis();
     m_activeGraphSource = g_numWaypoints > 0 ? "edited in memory" : "none";
@@ -138,7 +148,7 @@ bool CheckCrouchRequirement(const Vector TargetPosition)
     return upcheck.flFraction != 1.0f;
 }
 
-void CreateWaypoint(Vector Next, float range)
+void CreateWaypoint(Vector Next, float range, float minimumHeight = std::numeric_limits<float>::lowest())
 {
     Next.z += 19.0f;
     TraceResult tr{};
@@ -162,6 +172,8 @@ void CreateWaypoint(Vector Next, float range)
     const bool isBreakable = IsBreakable(tr.pHit);
     Vector TargetPosition = tr2.vecEndPos;
     TargetPosition.z = TargetPosition.z + 19.0f;
+    if (TargetPosition.z < minimumHeight)
+        return;
 
     const int endindex = g_waypoint->FindNearestInCircle(TargetPosition, range);
     if (IsValidWaypoint(endindex))
@@ -194,6 +206,7 @@ void Waypoint::CancelAnalysis(void)
         path = nullptr;
     }
     m_analysisCount = 0;
+    m_analysisOptimizeNode = -1;
     g_analyzewaypoints = false;
 }
 
@@ -218,7 +231,9 @@ bool Waypoint::StartAnalysis(bool seed)
     m_analysisLastWaypoint = m_lastWaypoint;
     m_analysisNode = 0;
     m_analysisDirection = 0;
+    m_analysisPruned = 0;
     m_analysisLegacy = ebot_use_old_analyzer.GetBool();
+    m_analysisAdaptiveSpacing = ebot_analyze_optimize_spacing.GetBool();
     if (seed)
     {
         SetAnalysisWorkspace(true);
@@ -226,6 +241,7 @@ bool Waypoint::StartAnalysis(bool seed)
         SetAnalysisWorkspace(false);
     }
 
+    m_analysisSeedCount = m_analysisCount;
     g_analyzewaypoints = m_analysisCount > 0;
     m_analysisResult = g_analyzewaypoints ? "running" : "no seed waypoints";
     return g_analyzewaypoints;
@@ -237,6 +253,34 @@ static float AnalysisSpacing()
     return std::isfinite(configured) && configured > 0.0f ? cminf(configured, 128.0f) : 40.0f;
 }
 
+static bool HasClearLevelWalk(const Vector& a, const Vector& b, edict_t* world, edict_t* ignoreEntity);
+
+static float AdaptiveAnalysisSpacing(const Path& source, const Vector& direction, float range)
+{
+    if (range >= 64.0f || source.flags != 0)
+        return range;
+    edict_t* world = INDEXENT(0);
+    if (world == nullptr)
+        return range;
+
+    const float wider = cminf(64.0f, range * 1.6f);
+    const Vector forward = direction * wider;
+    const Vector lateral(-24.0f * direction.y, 24.0f * direction.x, 0.0f);
+    const Vector& from = source.origin;
+    const Vector to = from + forward;
+    // Keep the base probe layout where a raised probe might reach another floor.
+    const Vector baseTarget = from + direction * range;
+    TraceResult above{};
+    TraceHull(baseTarget + Vector(0.0f, 0.0f, 147.0f), baseTarget, true, head_hull, g_hostEntity, &above);
+    if (above.fStartSolid || above.fAllSolid || above.flFraction != 1.0f)
+        return range;
+    if (HasClearLevelWalk(from, to, world, g_hostEntity) &&
+        HasClearLevelWalk(from - lateral, to - lateral, world, g_hostEntity) &&
+        HasClearLevelWalk(from + lateral, to + lateral, world, g_hostEntity))
+        return wider;
+    return range;
+}
+
 void Waypoint::Analyze(void)
 {
     if (!g_analyzewaypoints)
@@ -244,6 +288,12 @@ void Waypoint::Analyze(void)
 
     if (FNullEnt(g_hostEntity) && !IsDedicatedServer())
         return;
+
+    if (m_analysisOptimizeNode >= 0)
+    {
+        OptimizeAnalysis();
+        return;
+    }
 
     constexpr int normalProbes = 4;
     const float minimumFps = ebot_analyzer_min_fps.GetFloat();
@@ -267,7 +317,25 @@ void Waypoint::Analyze(void)
         }
         else
         {
-            CreateWaypoint(origin + offsets[m_analysisDirection], range);
+            const Vector& offset = offsets[m_analysisDirection];
+            constexpr int horizontalProbes = 4;
+            if (!m_analysisAdaptiveSpacing)
+                CreateWaypoint(origin + offset, range);
+            else if (m_analysisDirection < horizontalProbes)
+            {
+                const Vector direction(offset.x / range, offset.y / range, 0.0f);
+                const float step = AdaptiveAnalysisSpacing(*m_paths[m_analysisNode], direction, range);
+                m_analysisWideProbe[m_analysisDirection] = step > range;
+                CreateWaypoint(origin + direction * step, step);
+            }
+            else
+            {
+                // A raised probe can still find another floor. Avoid refilling
+                // the flat ground that its matching horizontal probe sampled.
+                const bool wide = m_analysisWideProbe[m_analysisDirection - horizontalProbes];
+                const float minimumHeight = wide ? origin.z + 18.0f : std::numeric_limits<float>::lowest();
+                CreateWaypoint(origin + offset, range, minimumHeight);
+            }
             if (++m_analysisDirection == ARRAYSIZE_HLSDK(offsets))
             {
                 m_analysisDirection = 0;
@@ -290,15 +358,58 @@ void Waypoint::Analyze(void)
     }
 }
 
+template <typename GetNode>
+static void ProtectOpenGroundLinks(int count, bool* keep, const GetNode& getNode)
+{
+    std::fill(keep, keep + count, false);
+    for (int index = 0; index < count; ++index)
+    {
+        const Path* path = getNode(index);
+        if (path == nullptr)
+            continue;
+        for (int slot = 0; slot < Const_MaxPathIndex; ++slot)
+        {
+            const int next = path->index[slot];
+            const Path* target = getNode(next);
+            if (target == nullptr)
+                continue;
+            bool reciprocal = false;
+            for (int reverse = 0; reverse < Const_MaxPathIndex; ++reverse)
+                if (target->index[reverse] == index && target->connectionFlags[reverse] == 0)
+                    reciprocal = true;
+            if (!reciprocal || path->connectionFlags[slot] != 0)
+            {
+                keep[index] = true;
+                keep[next] = true;
+            }
+        }
+    }
+}
+
 void Waypoint::FinishAnalysis(void)
 {
-    if (!g_analyzewaypoints)
+    if (!g_analyzewaypoints || m_analysisOptimizeNode >= 0)
         return;
 
     SetAnalysisWorkspace(true);
-    AnalyzeDeleteUselessWaypoints();
     SetGoals();
-    const bool saved = g_numWaypoints > 0 && Save();
+    if (ebot_analyze_optimize_open.GetBool() && m_analysisSeedCount < g_numWaypoints)
+    {
+        m_analysisOptimizeNode = m_analysisSeedCount;
+        ProtectOpenGroundLinks(g_numWaypoints, m_analysisKeep, [&](int index) { return GetPath(index); });
+        m_analysisResult = "optimizing open ground";
+    }
+    SetAnalysisWorkspace(false);
+
+    if (m_analysisOptimizeNode < 0)
+        PublishAnalysis();
+}
+
+void Waypoint::PublishAnalysis(void)
+{
+    SetAnalysisWorkspace(true);
+    const bool compacted = CompactAnalysisGraph();
+    const bool saved = compacted && g_numWaypoints > 0 && Save();
     SetAnalysisWorkspace(false);
 
     if (saved)
@@ -316,11 +427,14 @@ void Waypoint::FinishAnalysis(void)
         m_analysisResult = "published";
         m_activeGraphSource = "analyzer";
         ServerPrint("Waypoint analysis finished. Installed %d nodes.", g_numWaypoints);
+        if (ebot_analyze_optimize_open.GetBool() || m_analysisPruned > 0)
+            ServerPrint("Open-ground optimization removed %d redundant waypoints.", m_analysisPruned);
     }
     else
     {
-        m_analysisResult = "finished without publishing a graph";
-        ServerPrint("Waypoint analysis produced no usable file. Keeping the active graph.");
+        m_analysisResult = compacted ? "finished without publishing a graph" : "failed to compact the generated graph";
+        ServerPrint(compacted ? "Waypoint analysis produced no usable file. Keeping the active graph."
+            : "Could not compact the generated waypoints. Keeping the active graph.");
     }
 
     g_waypointOn = false;
@@ -332,11 +446,223 @@ void Waypoint::FinishAnalysis(void)
     }
 }
 
+static bool IsOrdinaryWalkWaypoint(const Path& path)
+{
+    return path.flags == 0 && path.mesh == 0 && path.gravity == 0.0f;
+}
+
+static bool HasClearLevelWalk(const Vector& a, const Vector& b, edict_t* world, edict_t* ignoreEntity)
+{
+    if (world == nullptr)
+        return false;
+    const Vector lift(0.0f, 0.0f, 1.0f);
+    TraceResult trace{};
+    TraceHull(a + lift, b + lift, true, human_hull, ignoreEntity, &trace);
+    if (trace.fStartSolid || trace.fAllSolid || trace.flFraction != 1.0f)
+        return false;
+
+    const Vector delta = b - a;
+    const int steps = cmax(1, static_cast<int>(std::ceil(delta.GetLength() / 16.0f)));
+    for (int i = 0; i <= steps; ++i)
+    {
+        const Vector sample = a + delta * (static_cast<float>(i) / steps);
+        if (POINT_CONTENTS(sample - Vector(0.0f, 0.0f, 28.0f)) != CONTENTS_EMPTY)
+            return false;
+
+        TraceHull(sample + lift, sample - Vector(0.0f, 0.0f, 10.0f), true, human_hull, ignoreEntity, &trace);
+        if (trace.fStartSolid || trace.fAllSolid || !(trace.flFraction >= 0.0f && trace.flFraction < 1.0f) ||
+            trace.pHit != world || !(trace.vecPlaneNormal.z >= 0.98f))
+            return false;
+    }
+    return true;
+}
+
+struct OpenWaypointChoice
+{
+    int neighbors[Const_MaxPathIndex];
+    int count{};
+    int retained{-1};
+    float detour{};
+};
+
+template <typename GetNode>
+static bool FindRedundantOpenWaypoint(int index, const GetNode& getNode, edict_t* editor,
+    bool checkAlternateGeometry, OpenWaypointChoice& choice)
+{
+    const Path* candidate = getNode(index);
+    if (candidate == nullptr || !IsOrdinaryWalkWaypoint(*candidate))
+        return false;
+
+    constexpr float maxNeighborDistance = 96.0f;
+    constexpr float maxCoverageDistance = 64.0f;
+    constexpr float maxHeightDifference = 4.0f;
+    constexpr float maxDetour = 64.0f;
+    int* neighbors = choice.neighbors;
+    float distances[Const_MaxPathIndex];
+    int& count = choice.count;
+    int& nearest = choice.retained;
+    float nearestDistance = maxCoverageDistance;
+    for (const int next : candidate->index)
+    {
+        const Path* neighbor = getNode(next);
+        if (neighbor == nullptr)
+            continue;
+
+        const Vector offset = neighbor->origin - candidate->origin;
+        const float distance = offset.GetLength();
+        if (!IsOrdinaryWalkWaypoint(*neighbor) || next == index ||
+            std::find(neighbors, neighbors + count, next) != neighbors + count ||
+            !(distance <= maxNeighborDistance) || !(cabsf(offset.z) <= maxHeightDifference))
+            return false;
+
+        neighbors[count] = next;
+        distances[count++] = distance;
+        if (distance <= nearestDistance)
+        {
+            nearest = next;
+            nearestDistance = distance;
+        }
+    }
+    if (count < 2 || nearest < 0)
+        return false;
+
+    // Every neighbor pair must retain a short two-way route within the local graph.
+    // Using only this neighborhood keeps the search bounded by the waypoint link limit.
+    float edges[Const_MaxPathIndex][Const_MaxPathIndex];
+    for (int i = 0; i < count; ++i)
+    {
+        const Path& source = *getNode(neighbors[i]);
+        for (int j = 0; j < count; ++j)
+        {
+            float& distance = edges[i][j];
+            distance = std::numeric_limits<float>::infinity();
+            if (i == j)
+            {
+                distance = 0.0f;
+                continue;
+            }
+
+            const Path& target = *getNode(neighbors[j]);
+            const Vector offset = source.origin - target.origin;
+            if (!(cabsf(offset.z) <= maxHeightDifference) || !(offset.GetLengthSquared() <= SquaredF(maxNeighborDistance)))
+                continue;
+
+            const auto forward = std::find(source.index, source.index + Const_MaxPathIndex, neighbors[j]);
+            const auto reverse = std::find(target.index, target.index + Const_MaxPathIndex, neighbors[i]);
+            if (forward != source.index + Const_MaxPathIndex && reverse != target.index + Const_MaxPathIndex &&
+                source.connectionFlags[forward - source.index] == 0 && target.connectionFlags[reverse - target.index] == 0)
+                distance = offset.GetLength();
+        }
+    }
+    const auto checkDetours = [&]() {
+        float routes[Const_MaxPathIndex][Const_MaxPathIndex];
+        for (int i = 0; i < count; ++i)
+            std::copy(edges[i], edges[i] + count, routes[i]);
+        for (int k = 0; k < count; ++k)
+            for (int i = 0; i < count; ++i)
+                for (int j = 0; j < count; ++j)
+                    routes[i][j] = cminf(routes[i][j], routes[i][k] + routes[k][j]);
+
+        choice.detour = 0.0f;
+        for (int i = 0; i < count; ++i)
+            for (int j = i + 1; j < count; ++j)
+            {
+                const float direct = distances[i] + distances[j];
+                if (routes[i][j] > direct + maxDetour)
+                    return false;
+                choice.detour = cmaxf(choice.detour, routes[i][j] - direct);
+            }
+        return true;
+    };
+    if (!checkDetours())
+        return false;
+
+    edict_t* world = INDEXENT(0);
+    if (world == nullptr || !HasClearLevelWalk(candidate->origin, getNode(nearest)->origin, world, editor))
+        return false;
+
+    // Four diagonal sweeps keep waypoints at walls, corners, and ledges.
+    for (const float dx : {-24.0f, 24.0f})
+        for (const float dy : {-24.0f, 24.0f})
+            if (!HasClearLevelWalk(candidate->origin, candidate->origin + Vector(dx, dy, 0.0f), world, editor))
+                return false;
+
+    if (checkAlternateGeometry)
+    {
+        for (int i = 0; i < count; ++i)
+            for (int j = i + 1; j < count; ++j)
+                if (std::isfinite(edges[i][j]) &&
+                    !HasClearLevelWalk(getNode(neighbors[i])->origin, getNode(neighbors[j])->origin, world, editor))
+                    edges[i][j] = edges[j][i] = std::numeric_limits<float>::infinity();
+        if (!checkDetours())
+            return false;
+    }
+    return true;
+}
+
+bool Waypoint::PruneOpenWaypoint(int index)
+{
+    OpenWaypointChoice choice;
+    if (m_analysisKeep[index] ||
+        !FindRedundantOpenWaypoint(index, [&](int node) { return GetPath(node); }, g_hostEntity, false, choice))
+        return false;
+    for (int i = 0; i < choice.count; ++i)
+    {
+        const int next = choice.neighbors[i];
+        Path& neighbor = *m_paths[next];
+        // Keep the complete set of waypoints that justified this removal.
+        m_analysisKeep[next] = true;
+        for (int slot = 0; slot < Const_MaxPathIndex; ++slot)
+        {
+            if (neighbor.index[slot] == index)
+            {
+                neighbor.index[slot] = -1;
+                neighbor.connectionFlags[slot] = 0;
+            }
+        }
+    }
+    delete m_paths[index];
+    m_paths[index] = nullptr;
+    return true;
+}
+
+void Waypoint::OptimizeAnalysis(void)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
+    SetAnalysisWorkspace(true);
+    for (int visits = 0; visits < 24 && m_analysisOptimizeNode < g_numWaypoints; ++visits)
+    {
+        if (PruneOpenWaypoint(m_analysisOptimizeNode++))
+            ++m_analysisPruned;
+        if (std::chrono::steady_clock::now() >= deadline)
+            break;
+    }
+    SetAnalysisWorkspace(false);
+    if (m_analysisOptimizeNode >= m_analysisCount)
+        PublishAnalysis();
+}
+
 void Waypoint::AnalyzeDeleteUselessWaypoints(void)
 {
-    bool connected[Const_MaxWaypoints]{};
-    int remap[Const_MaxWaypoints];
+    if (!CompactAnalysisGraph())
+        ServerPrint("Could not compact the generated waypoints.");
+}
+
+bool Waypoint::CompactAnalysisGraph()
+{
     const int previousCount = g_numWaypoints;
+    if (previousCount < 0 || previousCount > Const_MaxWaypoints)
+        return false;
+    if (previousCount == 0)
+    {
+        RefreshNavigation();
+        return true;
+    }
+    std::unique_ptr<int[]> remap(new(std::nothrow) int[previousCount]{});
+    if (!remap)
+        return false;
+
+    // Mark nodes with a valid incoming or outgoing link before assigning their new indices.
     for (int i = 0; i < previousCount; ++i)
     {
         Path* path = m_paths[i];
@@ -353,38 +679,42 @@ void Waypoint::AnalyzeDeleteUselessWaypoints(void)
             }
             else
             {
-                connected[i] = true;
-                connected[destination] = true;
+                remap[i] = 1;
+                remap[destination] = 1;
             }
         }
     }
 
     int count = 0;
     for (int i = 0; i < previousCount; ++i)
+        remap[i] = remap[i] != 0 ? count++ : -1;
+
+    for (int i = 0; i < previousCount; ++i)
     {
-        remap[i] = -1;
-        if (connected[i])
+        Path* path = m_paths[i];
+        if (path == nullptr)
+            continue;
+
+        const int newIndex = remap[i];
+        if (newIndex < 0)
         {
-            remap[i] = count;
-            m_paths[count++] = m_paths[i];
+            delete path;
+            continue;
         }
-        else
-            delete m_paths[i];
+
+        for (int16& destination : path->index)
+        {
+            if (destination >= 0)
+                destination = static_cast<int16>(remap[destination]);
+        }
+        m_paths[newIndex] = path;
     }
     for (int i = count; i < previousCount; ++i)
         m_paths[i] = nullptr;
     g_numWaypoints = count;
 
-    for (int i = 0; i < count; ++i)
-    {
-        for (int16& destination : m_paths[i]->index)
-        {
-            if (destination >= 0)
-                destination = static_cast<int16>(remap[destination]);
-        }
-    }
-
     RefreshNavigation();
+    return true;
 }
 
 void Waypoint::AddPath(const int addIndex, const int pathIndex, const int type)
@@ -685,7 +1015,14 @@ int Waypoint::FindNearest(Vector origin, float minDistance, int flags, edict_t* 
 // returns all waypoints within radius from position
 void Waypoint::FindInRadius(Vector origin, float radius, int* holdTab, int* count)
 {
+    if (count == nullptr)
+        return;
     const int maxCount = *count;
+    if (holdTab == nullptr || maxCount <= 0)
+    {
+        *count = -1;
+        return;
+    }
     const float rad = SquaredF(radius);
     *count = 0;
     int i;
@@ -734,6 +1071,8 @@ void Waypoint::SgdWp_Set(const char* modset)
         g_autoWaypoint = false;
         g_sgdWaypoint = true;
         g_sautoWaypoint = false;
+        m_sgdMenuHoldStart = 0.0f;
+        m_sgdMenuHandled = false;
 
         if (g_numWaypoints < 1)
             CreateBasic();
@@ -1086,7 +1425,7 @@ void Waypoint::Delete(void)
 
 void Waypoint::DeleteByIndex(const int index)
 {
-    if (index < 0 || g_numWaypoints > Const_MaxWaypoints || !IsValidWaypoint(index))
+    if (index < 0 || index >= g_numWaypoints || g_numWaypoints > Const_MaxWaypoints)
         return;
 
     for (int i = 0; i < g_numWaypoints; ++i)
@@ -1316,13 +1655,7 @@ void Waypoint::CreatePath(char dir)
 void Waypoint::TeleportWaypoint(void)
 {
     m_facingAtIndex = GetFacingIndex();
-    if (!IsValidWaypoint(m_facingAtIndex))
-        return;
-
-    if (m_paths[m_facingAtIndex] == nullptr)
-        return;
-
-    (*g_engfuncs.pfnSetOrigin) (g_hostEntity, m_paths[m_facingAtIndex]->origin);
+    TeleportToWaypoint(g_hostEntity, m_facingAtIndex);
 }
 
 // this function allow player to manually remove a path from one waypoint to another
@@ -1406,10 +1739,7 @@ void Waypoint::CacheWaypoint(void)
 // calculate "wayzones" for the nearest waypoint to pentedict (meaning a dynamic distance area to vary waypoint origin)
 void Waypoint::CalculateWayzone(const int index)
 {
-    if (!IsValidWaypoint(index))
-        return;
-
-    Path* path = m_paths[index];
+    Path* const path = GetPath(index);
     if (path == nullptr)
         return;
 
@@ -1418,17 +1748,13 @@ void Waypoint::CalculateWayzone(const int index)
         path->radius = 0;
         return;
     }
+    const Vector start = path->origin;
+    const uint32 revision = m_activeGraphRevision;
 
     for (const auto& link : path->index)
     {
-        if (!IsValidWaypoint(link))
-            continue;
-
-        Path* pointer = m_paths[link];
-        if (pointer == nullptr)
-            continue;
-
-        if (pointer->flags & (WAYPOINT_LADDER | WAYPOINT_JUMP))
+        const Path* neighbor = GetPath(link);
+        if (neighbor != nullptr && (neighbor->flags & (WAYPOINT_LADDER | WAYPOINT_JUMP)))
         {
             path->radius = 0;
             return;
@@ -1436,7 +1762,7 @@ void Waypoint::CalculateWayzone(const int index)
     }
 
     TraceResult tr{};
-    Vector start, direction;
+    Vector direction;
     bool wayBlocked = false;
     int finalRadius = 0;
 
@@ -1445,13 +1771,12 @@ void Waypoint::CalculateWayzone(const int index)
     for (scanDistance = 32; scanDistance < 128; scanDistance += 16)
     {
         const float scan = static_cast<float>(scanDistance);
-        start = path->origin;
 
         MakeVectors(nullvec);
         direction = g_pGlobals->v_forward * scan;
         direction = direction.ToAngles();
 
-        finalRadius = scan;
+        finalRadius = scanDistance;
 
         for (circleRadius = 0; circleRadius < 360; circleRadius += 20)
         {
@@ -1513,8 +1838,10 @@ void Waypoint::CalculateWayzone(const int index)
             break;
     }
 
-    finalRadius -= 16;
-    path->radius = static_cast<uint8_t>(cclamp(finalRadius, 0, 255));
+    // Engine tracing can invoke hooks. Only update the graph we started with.
+    Path* const current = GetPath(index);
+    if (current != nullptr && current == path && m_activeGraphRevision == revision)
+        current->radius = static_cast<uint8_t>(cclamp(finalRadius - 16, 0, 255));
 }
 
 Vector Waypoint::GetBottomOrigin(const Path* waypoint)
@@ -1825,11 +2152,7 @@ static const char* ReadWaypointGraph(File& file, WaypointHeader& header, std::un
 
     for (int i = 0; i < header.pointNumber; ++i)
     {
-        nodes[i].reset(new(std::nothrow) Path{});
-        if (!nodes[i])
-            return "could not allocate waypoint";
-
-        Path& path = *nodes[i];
+        Path path{};
         if (compressed)
             path = decoded[i];
         else if (header.fileVersion == FV_WAYPOINT ? file.Read(&path, recordSize) != 1 :
@@ -1839,6 +2162,10 @@ static const char* ReadWaypointGraph(File& file, WaypointHeader& header, std::un
         const char* error = ValidateWaypoint(path, i, header.pointNumber);
         if (error != nullptr)
             return error;
+        Path* const node = new(std::nothrow) Path(path);
+        if (node == nullptr)
+            return "could not allocate waypoint";
+        nodes[i].reset(node);
     }
 
     return nullptr;
@@ -1901,8 +2228,10 @@ bool Waypoint::Load(void)
     }
 
     WaypointHeader& header = m_loadStatus.header;
-    std::unique_ptr<Path> nodes[Const_MaxWaypoints];
-    const char* error = ReadWaypointGraph(file, header, nodes, &m_loadStatus.headerRead);
+    using OwnedPath = std::unique_ptr<Path>;
+    std::unique_ptr<OwnedPath[]> nodes(new(std::nothrow) OwnedPath[Const_MaxWaypoints]);
+    const char* error = nodes ? ReadWaypointGraph(file, header, nodes.get(), &m_loadStatus.headerRead) :
+        "could not allocate a waypoint load workspace";
     file.Close();
     if (error != nullptr)
     {
@@ -1924,25 +2253,29 @@ bool Waypoint::Load(void)
         return false;
     }
 
-    ClearGraph();
-    g_numWaypoints = header.pointNumber;
-    for (int i = 0; i < g_numWaypoints; ++i)
-    {
-        m_paths[i] = nodes[i].release();
-        m_waypointDisplayTime[i] = 0.0f;
-    }
-
+    InstallGraph(nodes.get(), header.pointNumber, downloaded ? "download" : "local file");
     snprintf(m_infoBuffer, sizeof(m_infoBuffer), "Using waypoint file by %.32s", header.author);
     m_loadStatus.loadedNodes = g_numWaypoints;
     m_loadStatus.result = "loaded";
     if (downloaded)
         m_loadStatus.downloadResult = "installed";
-    m_activeGraphSource = downloaded ? "download" : "local file";
+    return true;
+}
+
+void Waypoint::InstallGraph(std::unique_ptr<Path>* nodes, int count, const char* source)
+{
+    ClearGraph();
+    g_numWaypoints = count;
+    for (int i = 0; i < count; ++i)
+    {
+        m_activePaths[i] = nodes[i].release();
+        m_waypointDisplayTime[i] = 0.0f;
+    }
+    m_activeGraphSource = source;
     InitTypes();
     g_botManager->InvalidateWaypointRoutes();
     m_pathDisplayTime = 0.0f;
     m_arrowDisplayTime = 0.0f;
-    return true;
 }
 
 static void PrintWaypointLine(edict_t* recipient, const char* format, ...)
@@ -1958,15 +2291,2933 @@ static void PrintWaypointLine(edict_t* recipient, const char* format, ...)
         ClientPrint(recipient, print_console, "%s", line);
 }
 
+bool Waypoint::OwnsEditDraft(edict_t* player) const
+{
+    return m_editDraft && player != nullptr && m_editDraft->ownerIndex == ENTINDEX(player) &&
+        m_editDraft->ownerSerial == player->serialnumber;
+}
+
+WaypointDraftStatus Waypoint::GetDraftStatus(edict_t* player) const
+{
+    if (!OwnsEditDraft(player))
+        return {m_editDraft != nullptr, false, 0, false, false, -1, 0, 0, -1, 0};
+
+    const EditDraft& draft = *m_editDraft;
+    int placements = 0;
+    for (int i = draft.baseCount; i < draft.count; ++i)
+        placements += !draft.deleted[i];
+    return {true, true, placements,
+        draft.historyCursor > 0, draft.historyCursor < draft.history.GetElementNumber(),
+        draft.marked, draft.marked >= 0 ? draft.paths[draft.marked].flags : 0,
+        static_cast<int>(std::count(draft.selected, draft.selected + draft.count, true)), draft.routeEnd, draft.areaMarks};
+}
+
+void Waypoint::CancelEditDraft(edict_t* owner)
+{
+    if (owner == nullptr || OwnsEditDraft(owner))
+        m_editDraft.reset();
+}
+
+bool Waypoint::StartEditDraft(edict_t* player)
+{
+    if (m_editDraft)
+    {
+        PrintWaypointLine(player, OwnsEditDraft(player) ? "You already have a waypoint draft." :
+            "Another admin is editing a waypoint draft.");
+        return false;
+    }
+    if (g_analyzewaypoints || m_paths != m_activePaths)
+    {
+        PrintWaypointLine(player, "Wait for waypoint analysis to finish before starting a draft.");
+        return false;
+    }
+
+    std::unique_ptr<EditDraft> draft(new(std::nothrow) EditDraft);
+    if (!draft)
+    {
+        PrintWaypointLine(player, "Could not allocate a waypoint draft.");
+        return false;
+    }
+    for (int i = 0; i < g_numWaypoints; ++i)
+    {
+        const Path* path = GetActivePath(i);
+        if (path == nullptr)
+        {
+            PrintWaypointLine(player, "Could not copy waypoint #%d into the draft.", i);
+            return false;
+        }
+        draft->paths[i] = *path;
+    }
+    draft->ownerIndex = ENTINDEX(player);
+    draft->ownerSerial = player->serialnumber;
+    draft->baseCount = draft->count = g_numWaypoints;
+    draft->historyCursor = 0;
+    draft->marked = -1;
+    m_editDraft = std::move(draft);
+    PrintWaypointLine(player, "Waypoint draft started with %d active waypoints.", g_numWaypoints);
+    return true;
+}
+
+bool Waypoint::GetDraftPlacement(edict_t* player, bool crouched, Vector& origin) const
+{
+    if (player->v.deadflag != DEAD_NO || !(player->v.health > 0.0f) ||
+        !(player->v.flags & FL_ONGROUND) || player->v.movetype != MOVETYPE_WALK)
+    {
+        PrintWaypointLine(player, "Stand on walkable ground to place or move a draft waypoint.");
+        return false;
+    }
+    origin = GetEntityOrigin(player);
+    const bool playerCrouched = (player->v.flags & FL_DUCKING) != 0;
+    if (crouched != playerCrouched)
+        origin.z += crouched ? -18.0f : 18.0f;
+    if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z))
+    {
+        PrintWaypointLine(player, "Cannot place a waypoint at an invalid position.");
+        return false;
+    }
+    TraceResult trace{};
+    TraceHull(origin, origin, true, crouched ? head_hull : human_hull, player, &trace);
+    if (trace.fStartSolid || trace.fAllSolid || trace.flFraction != 1.0f)
+    {
+        PrintWaypointLine(player, "There is not enough clearance to place a waypoint here.");
+        return false;
+    }
+    return true;
+}
+
+bool Waypoint::PlaceDraftWaypoint(edict_t* player)
+{
+    Vector origin;
+    const bool crouched = (player->v.flags & FL_DUCKING) != 0;
+    if (!GetDraftPlacement(player, crouched, origin) || !OwnsEditDraft(player))
+        return false;
+    if (m_editDraft->count >= Const_MaxWaypoints)
+    {
+        PrintWaypointLine(player, "The waypoint draft has reached its node limit.");
+        return false;
+    }
+
+    EditDraft& draft = *m_editDraft;
+    const uint32 flags = crouched ? WAYPOINT_CROUCH : 0;
+    for (int i = 0; i < draft.count; ++i)
+    {
+        const Path& existing = draft.paths[i];
+        if (!draft.deleted[i] && existing.flags == flags && (existing.origin - origin).GetLengthSquared() <= SquaredF(4.0f))
+        {
+            PrintWaypointLine(player, "Waypoint #%d already covers this position.", i);
+            return false;
+        }
+    }
+
+    const int index = draft.count;
+    if (!RecordDraftEdit(player, DraftEdit{}))
+        return false;
+    Path& path = draft.paths[index];
+    path = Path{};
+    draft.deleted[index] = false;
+    path.origin = origin;
+    path.flags = flags;
+    std::fill(path.index, path.index + Const_MaxPathIndex, int16{-1});
+    ++draft.count;
+    PrintWaypointLine(player, "Placed draft waypoint #%d (%.1f, %.1f, %.1f).", index, origin.x, origin.y, origin.z);
+    return true;
+}
+
+bool Waypoint::RecordDraftEdit(edict_t* player, const DraftEdit& edit)
+{
+    EditDraft& draft = *m_editDraft;
+    constexpr int editLimit = 2 * Const_MaxWaypoints;
+    if (draft.historyCursor >= editLimit)
+    {
+        PrintWaypointLine(player, "Draft edit limit reached. Undo an edit, apply, or discard the draft.");
+        return false;
+    }
+    if (!draft.history.SetAt(draft.historyCursor, edit))
+    {
+        PrintWaypointLine(player, "Could not record the draft edit.");
+        return false;
+    }
+    ++draft.historyCursor;
+    draft.history.RemoveAt(draft.historyCursor, draft.history.GetElementNumber() - draft.historyCursor);
+    return true;
+}
+
+void Waypoint::ReplayDraftHistory(bool redo)
+{
+    EditDraft& draft = *m_editDraft;
+    const int boundary = redo ? draft.historyCursor : draft.historyCursor - 1;
+    const int edits = cmax(1, draft.history[boundary].batchSize);
+    for (int i = 0; i < edits; ++i)
+    {
+        const int index = redo ? draft.historyCursor++ : --draft.historyCursor;
+        ReplayDraftEdit(draft.history[index], redo);
+    }
+}
+
+void Waypoint::ReplayDraftEdit(const DraftEdit& edit, bool redo)
+{
+    EditDraft& draft = *m_editDraft;
+    if (edit.kind == DraftEditKind::Place)
+    {
+        draft.count += redo ? 1 : -1;
+        if (draft.marked >= draft.count)
+            draft.marked = -1;
+        if (!redo)
+        {
+            draft.selected[draft.count] = false;
+            if (draft.routeEnd >= draft.count)
+                draft.routeEnd = -1;
+        }
+        return;
+    }
+    if (edit.kind == DraftEditKind::Delete)
+    {
+        draft.deleted[edit.index] = redo;
+        if (redo && draft.marked == edit.index)
+            draft.marked = -1;
+        if (redo)
+        {
+            draft.selected[edit.index] = false;
+            if (draft.routeEnd == edit.index)
+                draft.routeEnd = -1;
+        }
+        return;
+    }
+    if (edit.kind == DraftEditKind::Update)
+    {
+        Path& path = draft.paths[edit.index];
+        path.origin = redo ? edit.afterOrigin : edit.beforeOrigin;
+        path.flags = redo ? edit.afterFlags : edit.beforeFlags;
+        path.radius = redo ? edit.afterRadius : edit.beforeRadius;
+        return;
+    }
+    for (int i = 0; i < edit.linkCount; ++i)
+    {
+        const DraftLink& link = edit.links[i];
+        Path& path = draft.paths[link.source];
+        path.index[link.slot] = redo ? link.after : link.before;
+        path.connectionFlags[link.slot] = redo ? link.afterFlags : link.beforeFlags;
+    }
+}
+
+int Waypoint::SelectDraftWaypoint(edict_t* player, const char* argument) const
+{
+    const EditDraft& draft = *m_editDraft;
+    if (!IsNullString(argument))
+    {
+        char* end = nullptr;
+        const long index = strtol(argument, &end, 10);
+        return end != argument && *end == '\0' && index >= 0 && index < draft.count && !draft.deleted[index] ?
+            static_cast<int>(index) : -1;
+    }
+
+    const Vector eye = GetEntityOrigin(player) + player->v.view_ofs;
+    MakeVectors(player->v.v_angle);
+    const Vector forward = g_pGlobals->v_forward;
+    int target = -1;
+    float closest = SquaredF(18.0f);
+    float nearestAlong = 500.0f;
+    for (int i = 0; i < draft.count; ++i)
+    {
+        if (draft.deleted[i])
+            continue;
+        const Vector origin = draft.paths[i].origin;
+        const Vector offset = origin - eye;
+        const float along = offset | forward;
+        if (!(along > 0.0f && along <= 500.0f))
+            continue;
+
+        const float distance = (offset - forward * along).GetLengthSquared();
+        if (!(distance < closest || (target >= 0 && distance == closest && along < nearestAlong)))
+            continue;
+
+        TraceResult trace{};
+        TraceLine(eye, origin, true, false, player, &trace);
+        if (!trace.fStartSolid && !trace.fAllSolid && trace.flFraction == 1.0f)
+        {
+            target = i;
+            closest = distance;
+            nearestAlong = along;
+        }
+    }
+    return target;
+}
+
+static bool CanWalkDraftLink(const Path& source, const Path& target, edict_t* player)
+{
+    const auto flags = source.flags | target.flags;
+    if (flags & (WAYPOINT_LADDER | WAYPOINT_LIFT))
+        return false;
+
+    // Navigation chooses its walking stance from the destination waypoint.
+    const bool crouch = (target.flags & WAYPOINT_CROUCH) && !(target.flags & WAYPOINT_CAMP);
+    const int hull = crouch ? head_hull : human_hull;
+    const Vector lower(0.0f, 0.0f, 18.0f);
+    const auto originForHull = [&](const Path& path) {
+        const bool originCrouched = (path.flags & WAYPOINT_CROUCH) != 0;
+        if (crouch == originCrouched)
+            return path.origin;
+        return crouch ? path.origin - lower : path.origin + lower;
+    };
+    const Vector from = originForHull(source);
+    const Vector to = originForHull(target);
+    const Vector delta = to - from;
+    const float length = delta.GetLength();
+    if (!(length > 1.0f && length <= 256.0f))
+        return false;
+
+    const Vector lift(0.0f, 0.0f, 2.0f);
+    TraceResult trace{};
+    TraceHull(from + lift, to + lift, true, hull, player, &trace);
+    if (trace.fStartSolid || trace.fAllSolid || trace.flFraction != 1.0f)
+        return false;
+
+    const int steps = static_cast<int>(std::ceil(length / 16.0f));
+    float previousGround = 0.0f;
+    for (int i = 0; i <= steps; ++i)
+    {
+        const Vector sample = from + delta * (static_cast<float>(i) / steps);
+        TraceHull(sample + lift, sample - lower, true, hull, player, &trace);
+        if (trace.fStartSolid || trace.fAllSolid || !(trace.flFraction >= 0.0f && trace.flFraction < 1.0f) ||
+            !(trace.vecPlaneNormal.z >= 0.7f) || !std::isfinite(trace.vecEndPos.z))
+            return false;
+        if (i > 0 && cabsf(trace.vecEndPos.z - previousGround) > 18.0f)
+            return false;
+        previousGround = trace.vecEndPos.z;
+    }
+    return true;
+}
+
+static Vector JumpHullOrigin(const Vector& origin, uint32 flags)
+{
+    return (flags & WAYPOINT_CROUCH) ? origin : origin - Vector(0.0f, 0.0f, 18.0f);
+}
+
+static bool DraftTraversalSweep(const Vector& from, const Vector& to, int hull, edict_t* player)
+{
+    const Vector lift(0.0f, 0.0f, 1.0f);
+    TraceResult trace{};
+    TraceHull(from + lift, to + lift, true, hull, player, &trace);
+    return !trace.fStartSolid && !trace.fAllSolid && trace.flFraction == 1.0f;
+}
+
+static bool HasDraftRouteGround(const Path& path, edict_t* player)
+{
+    TraceResult trace{};
+    const Vector origin = path.origin + Vector(0.0f, 0.0f, 2.0f);
+    const int hull = (path.flags & WAYPOINT_CROUCH) ? head_hull : human_hull;
+    TraceHull(origin, origin, true, hull, player, &trace);
+    if (trace.fStartSolid || trace.fAllSolid || trace.flFraction != 1.0f)
+        return false;
+    TraceHull(origin, origin - Vector(0.0f, 0.0f, 14.0f), true, hull, player, &trace);
+    return !trace.fStartSolid && !trace.fAllSolid && trace.flFraction >= 0.0f && trace.flFraction < 1.0f &&
+        trace.vecPlaneNormal.z >= 0.7f;
+}
+
+static bool FindDraftFloor(const Vector& nearFloor, float rise, float drop, edict_t* player, Vector& floor)
+{
+    edict_t* world = INDEXENT(0);
+    TraceResult trace{};
+    TraceLine(nearFloor + Vector(0.0f, 0.0f, rise), nearFloor - Vector(0.0f, 0.0f, drop),
+        true, false, player, &trace);
+    if (world == nullptr || trace.pHit != world || trace.fStartSolid || trace.fAllSolid ||
+        !(trace.flFraction >= 0.0f && trace.flFraction < 1.0f) || !(trace.vecPlaneNormal.z >= 0.7f))
+        return false;
+    floor = trace.vecEndPos;
+    return POINT_CONTENTS(floor + Vector(0.0f, 0.0f, 4.0f)) == CONTENTS_EMPTY;
+}
+
+static bool CanJumpDraftLink(const Path& source, const Path& target, edict_t* player)
+{
+    if ((source.flags | target.flags) & (WAYPOINT_LADDER | WAYPOINT_LIFT))
+        return false;
+    const Vector from = JumpHullOrigin(source.origin, source.flags);
+    const Vector to = JumpHullOrigin(target.origin, target.flags);
+    const Vector delta = to - from;
+    const float gap = delta.GetLengthSquared2D();
+    const float configured = ebot_analyze_max_jump_height.GetFloat();
+    const float heightLimit = std::isfinite(configured) && configured > 0.0f ? cminf(configured, 80.0f) : 62.0f;
+    if (!(gap >= SquaredF(16.0f) && gap <= SquaredF(250.0f)) || !(delta.z >= -48.0f && delta.z < heightLimit))
+        return false;
+
+    if (!HasDraftRouteGround(source, player) || !HasDraftRouteGround(target, player))
+        return false;
+
+    // Check a crouched jump arc for clearance. The bot still executes its existing jump movement.
+    const float rise = cmaxf(cminf(44.0f, heightLimit), cmaxf(0.0f, delta.z) + 6.0f);
+    if (rise > heightLimit)
+        return false;
+    const float ascent = std::sqrt(rise);
+    const float flight = ascent + std::sqrt(rise - delta.z);
+    constexpr int steps = 16;
+    Vector previous = from;
+    for (int i = 1; i <= steps; ++i)
+    {
+        const float fraction = static_cast<float>(i) / steps;
+        Vector point = from + delta * fraction;
+        point.z = i == steps ? to.z : from.z + rise - SquaredF(ascent - flight * fraction);
+        if (!DraftTraversalSweep(previous, point, head_hull, player))
+            return false;
+        previous = point;
+    }
+    return true;
+}
+
+static bool CanDropDraftLink(const Path& source, const Path& target, edict_t* player)
+{
+    if ((source.flags | target.flags) & (WAYPOINT_LADDER | WAYPOINT_LIFT))
+        return false;
+    const Vector from = JumpHullOrigin(source.origin, source.flags);
+    const Vector to = JumpHullOrigin(target.origin, target.flags);
+    const Vector delta = to - from;
+    const float fall = -delta.z;
+    constexpr float maxHorizontal = 112.0f;
+    constexpr float maxDrop = 160.0f;
+    constexpr float maxImpactSpeed = 520.0f;
+    const float gravity = static_cast<float>(engine->GetGravity());
+    if (!(fall >= 32.0f && fall <= maxDrop) || !(delta.GetLengthSquared2D() <= SquaredF(maxHorizontal)) ||
+        !(gravity > 0.0f && 2.0f * gravity * fall <= SquaredF(maxImpactSpeed)) ||
+        !HasDraftRouteGround(source, player) || !HasDraftRouteGround(target, player))
+        return false;
+
+    const bool crouched = (target.flags & WAYPOINT_CROUCH) != 0;
+    const int hull = crouched ? head_hull : human_hull;
+    const Vector stance(0.0f, 0.0f, crouched ? 0.0f : 18.0f);
+    for (int step = 1; step <= 4; ++step)
+    {
+        const Vector lip = from + Vector(delta.x, delta.y, 0.0f) * (static_cast<float>(step) / 4.0f);
+        if (DraftTraversalSweep(from + stance, lip + stance, hull, player) &&
+            DraftTraversalSweep(lip + stance, to + stance, hull, player))
+            return true;
+    }
+    return false;
+}
+
+static bool IsNearLadderBrush(const Vector& point, const edict_t* ladder)
+{
+    const Vector& minimum = ladder->v.absmin;
+    const Vector& maximum = ladder->v.absmax;
+    return point.x >= minimum.x - 28.0f && point.x <= maximum.x + 28.0f &&
+        point.y >= minimum.y - 28.0f && point.y <= maximum.y + 28.0f &&
+        point.z >= minimum.z - 36.0f && point.z <= maximum.z + 36.0f;
+}
+
+static bool CanClimbDraftLink(const Path& source, const Path& target, edict_t* player)
+{
+    const bool fromLadder = (source.flags & WAYPOINT_LADDER) != 0;
+    const bool toLadder = (target.flags & WAYPOINT_LADDER) != 0;
+    const bool alongLadder = fromLadder && toLadder;
+    if ((!fromLadder && !toLadder) || ((source.flags | target.flags) & WAYPOINT_LIFT) ||
+        g_engfuncs.pfnFindEntityByString == nullptr)
+        return false;
+
+    const Vector stand(0.0f, 0.0f, 18.0f);
+    const Vector from = JumpHullOrigin(source.origin, source.flags) + stand;
+    const Vector to = JumpHullOrigin(target.origin, target.flags) + stand;
+    const Vector delta = to - from;
+    if (!(delta.GetLengthSquared2D() <= SquaredF(alongLadder ? 48.0f : 80.0f)) ||
+        !(cabsf(delta.z) <= (alongLadder ? 768.0f : 48.0f)))
+        return false;
+    if (!alongLadder && !HasDraftRouteGround(fromLadder ? target : source, player))
+        return false;
+
+    edict_t* ladder = nullptr;
+    for (int scan = 0; scan < g_pGlobals->maxEntities; ++scan)
+    {
+        ladder = FIND_ENTITY_BY_CLASSNAME(ladder, "func_ladder");
+        if (FNullEnt(ladder))
+            return false;
+        if ((!fromLadder || IsNearLadderBrush(from, ladder)) && (!toLadder || IsNearLadderBrush(to, ladder)))
+            return DraftTraversalSweep(from, to, human_hull, player);
+    }
+    return false;
+}
+
+static const char* DraftTraversalName(uint16 flags)
+{
+    switch (flags)
+    {
+    case 0: return "walk";
+    case PATHFLAG_JUMP: return "jump";
+    case PATHFLAG_DROP: return "drop";
+    case PATHFLAG_LADDER: return "ladder";
+    default: return "special traversal";
+    }
+}
+
+static bool CheckDraftTraversal(const Path& source, const Path& target, uint16 flags, edict_t* player)
+{
+    switch (flags)
+    {
+    case 0: return CanWalkDraftLink(source, target, player);
+    case PATHFLAG_JUMP: return CanJumpDraftLink(source, target, player);
+    case PATHFLAG_DROP: return CanDropDraftLink(source, target, player);
+    case PATHFLAG_LADDER: return CanClimbDraftLink(source, target, player);
+    default: return false;
+    }
+}
+
+int Waypoint::FindDraftLinkSlot(const Path& path, const bool* deleted)
+{
+    const auto* end = path.index + Const_MaxPathIndex;
+    const auto* free = std::find_if(path.index, end, [&](int index) { return index < 0 || deleted[index]; });
+    return free == end ? -1 : static_cast<int>(free - path.index);
+}
+
+bool Waypoint::EditDraftLink(edict_t* player, int target, bool bothWays, bool disconnect)
+{
+    EditDraft& draft = *m_editDraft;
+    const int from = draft.marked;
+    if (from == target)
+    {
+        PrintWaypointLine(player, "Choose a waypoint other than the marked one.");
+        return false;
+    }
+
+    DraftEdit edit{};
+    edit.kind = DraftEditKind::Links;
+    const int sources[] = {from, target};
+    const int targets[] = {target, from};
+    for (int direction = 0; direction < (bothWays ? 2 : 1); ++direction)
+    {
+        const int source = sources[direction];
+        const int destination = targets[direction];
+        const Path& path = draft.paths[source];
+        if (disconnect)
+        {
+            for (int slot = 0; slot < Const_MaxPathIndex; ++slot)
+                if (path.index[slot] == destination)
+                    edit.links[edit.linkCount++] = {source, slot, path.index[slot], -1, path.connectionFlags[slot], 0};
+            continue;
+        }
+
+        const auto* end = path.index + Const_MaxPathIndex;
+        if (std::find(path.index, end, destination) != end)
+            continue;
+        const int slot = FindDraftLinkSlot(path, draft.deleted);
+        if (slot < 0)
+        {
+            PrintWaypointLine(player, "Waypoint #%d has no free outgoing link slot.", source);
+            return false;
+        }
+        const auto& other = draft.paths[destination];
+        const bool climb = ((path.flags | other.flags) & WAYPOINT_LADDER) &&
+            CanClimbDraftLink(path, other, player);
+        if (!climb && !CanWalkDraftLink(path, other, player))
+        {
+            PrintWaypointLine(player, "Cannot walk from #%d to #%d. Check clearance, ground, or spacing.", source, destination);
+            return false;
+        }
+        edit.links[edit.linkCount++] = {source, slot, path.index[slot], static_cast<int16>(destination),
+            path.connectionFlags[slot], static_cast<uint16>(climb ? PATHFLAG_LADDER : 0)};
+    }
+    if (edit.linkCount == 0)
+    {
+        PrintWaypointLine(player, disconnect ? "No matching draft links to disconnect." : "Those draft links already exist.");
+        return false;
+    }
+    if (!RecordDraftEdit(player, edit))
+        return false;
+    ReplayDraftEdit(edit, true);
+    PrintWaypointLine(player, "%s #%d %s #%d in the draft.", disconnect ? "Disconnected" : "Connected",
+        from, bothWays ? "<->" : "->", target);
+    return true;
+}
+
+bool Waypoint::PreviewDraftRoutes(edict_t* player, int target)
+{
+    const EditDraft& draft = *m_editDraft;
+    if (draft.count <= 0 || draft.count > Const_MaxWaypoints || draft.marked < 0 || draft.marked >= draft.count ||
+        target < 0 || target >= draft.count)
+        return false;
+    if (target == draft.marked)
+    {
+        PrintWaypointLine(player, "Choose a different waypoint for the route end.");
+        return false;
+    }
+
+    std::unique_ptr<int[]> workspace(new(std::nothrow) int[2 * draft.count]);
+    if (!workspace)
+    {
+        PrintWaypointLine(player, "Could not allocate the route preview workspace.");
+        return false;
+    }
+    int* parent = workspace.get();
+    int* queue = parent + draft.count;
+    const auto preview = [&](int start, int end, bool reverse) {
+        std::fill(parent, parent + draft.count, -1);
+        parent[start] = start;
+        queue[0] = start;
+        int size = 1;
+        for (int cursor = 0; cursor < size && parent[end] < 0; ++cursor)
+        {
+            const int index = queue[cursor];
+            if (index < 0 || index >= draft.count || index >= Const_MaxWaypoints)
+                return false;
+            for (const int next : draft.paths[index].index)
+            {
+                if (next < 0 || next >= draft.count || draft.deleted[next] || parent[next] >= 0)
+                    continue;
+                parent[next] = index;
+                queue[size++] = next;
+            }
+        }
+        if (parent[end] < 0)
+        {
+            PrintWaypointLine(player, "No directed draft route from #%d to #%d.", start, end);
+            return false;
+        }
+
+        int hops = 0;
+        int blocked = 0;
+        int unverified = 0;
+        int jumps = 0;
+        int drops = 0;
+        int ladders = 0;
+        int count = 0;
+        for (int index = end; index != start; index = parent[index])
+        {
+            if (index < 0 || index >= draft.count || count >= draft.count)
+                return false;
+            queue[count++] = index;
+        }
+        for (int i = count - 1; i >= 0; --i)
+        {
+            const int from = parent[queue[i]];
+            const int to = queue[i];
+            const Path& source = draft.paths[from];
+            const Path& destination = draft.paths[to];
+            const auto* slot = std::find(source.index, source.index + Const_MaxPathIndex, to);
+            if (slot == source.index + Const_MaxPathIndex)
+                return false;
+            const uint16 flags = source.connectionFlags[slot - source.index];
+            jumps += flags == PATHFLAG_JUMP;
+            drops += flags == PATHFLAG_DROP;
+            ladders += flags == PATHFLAG_LADDER;
+            constexpr int checkLimit = 128;
+            const bool checked = hops < checkLimit && (flags == 0 || flags == PATHFLAG_JUMP ||
+                flags == PATHFLAG_DROP || flags == PATHFLAG_LADDER);
+            const bool clear = checked && CheckDraftTraversal(source, destination, flags, player);
+            if (!checked)
+                ++unverified;
+            else if (!clear)
+                ++blocked;
+            if (hops < 32 && g_sendMessage && g_modelIndexArrow > 0)
+            {
+                const Vector lift(0.0f, 0.0f, reverse ? 12.0f : 4.0f);
+                const Color color = !checked ? Color(205, 205, 205, 255) : !clear ? Color(255, 64, 64, 255) :
+                    reverse ? Color(255, 182, 64, 255) : Color(64, 210, 255, 255);
+                engine->DrawLine(player, source.origin + lift, destination.origin + lift, color, 6, 0, 0, 35, LINE_ARROW);
+            }
+            if ((!checked || !clear || flags != 0) && hops < 32)
+                PrintWaypointLine(player, "#%d -> #%d: %s (%s).", from, to, DraftTraversalName(flags),
+                    !checked ? "unchecked" : clear ? "clear" : "blocked");
+            ++hops;
+        }
+        PrintWaypointLine(player, "Route #%d -> #%d: %d links, %d jumps, %d drops, %d ladder links, %d blocked, %d unchecked.",
+            start, end, hops, jumps, drops, ladders, blocked, unverified);
+        return true;
+    };
+    const bool forward = preview(draft.marked, target, false);
+    const bool backward = preview(target, draft.marked, true);
+    return forward || backward;
+}
+
+WaypointRouteStatus Waypoint::GetRouteStatus(edict_t* player) const
+{
+    if (!OwnsEditDraft(player))
+        return {WaypointRouteState::Idle, 0, false, false, false};
+    const RouteRecording& route = m_editDraft->route;
+    return {route.state, route.count, route.plan != nullptr,
+        route.state == WaypointRouteState::Paused && route.count < RouteRecording::SampleLimit,
+        route.state == WaypointRouteState::Ready && route.traversals.GetElementNumber() > 0};
+}
+
+edict_t* Waypoint::GetRouteRecorderPlayer() const
+{
+    if (!m_editDraft || m_editDraft->route.state != WaypointRouteState::Recording)
+        return nullptr;
+    edict_t* player = INDEXENT(m_editDraft->ownerIndex);
+    return OwnsEditDraft(player) ? player : nullptr;
+}
+
+bool Waypoint::GetRouteSample(edict_t* player, RouteSample& sample)
+{
+    if (!IsValidPlayer(player) || player->v.deadflag != DEAD_NO || !(player->v.health > 0.0f) ||
+        !(player->v.flags & FL_ONGROUND) || player->v.movetype != MOVETYPE_WALK || player->v.waterlevel >= 2)
+        return false;
+    sample.origin = GetEntityOrigin(player);
+    sample.flags = (player->v.flags & FL_DUCKING) ? WAYPOINT_CROUCH : 0;
+    sample.startsSegment = false;
+    sample.traversal = -1;
+    return std::isfinite(sample.origin.x) && std::isfinite(sample.origin.y) && std::isfinite(sample.origin.z);
+}
+
+void Waypoint::AddRouteSample(RouteRecording& route, const RouteSample& sample)
+{
+    if (route.count >= RouteRecording::SampleLimit)
+        return;
+    if (route.count > 0 && !sample.startsSegment && sample.traversal < 0)
+    {
+        const RouteSample& previous = route.samples[route.count - 1];
+        if (previous.flags == sample.flags && (sample.origin - previous.origin).GetLengthSquared() <= 1.0f)
+            return;
+    }
+    route.samples[route.count++] = sample;
+}
+
+void Waypoint::EndRouteSegment(RouteRecording& route)
+{
+    if (route.observing)
+        AddRouteSample(route, route.last);
+    route.observing = false;
+    route.jumpPressed = false;
+    route.pending.kind = TraversalKind::Walk;
+}
+
+bool Waypoint::CaptureTraversalFrame(RecordedTraversal& pending, edict_t* player, float now, bool landed)
+{
+    const auto flags = (player->v.flags & FL_DUCKING) ? WAYPOINT_CROUCH : 0;
+    Vector point = JumpHullOrigin(GetEntityOrigin(player), flags);
+    const bool ladder = pending.kind == TraversalKind::Ladder;
+    if (ladder)
+        point.z += 18.0f;
+    const float elapsed = now - pending.observedAt;
+    if (!(elapsed >= 0.0f && elapsed <= 0.25f) || !(now - pending.startedAt <= (ladder ? 3.5f : 1.25f)) ||
+        !((point - pending.lastPosition).GetLengthSquared() <= SquaredF(cmaxf(48.0f, elapsed * 1024.0f))))
+        return false;
+    if (landed || (ladder && pending.count == 1) ||
+        (point - pending.points[pending.count - 1]).GetLengthSquared() >= SquaredF(ladder ? 12.0f : 8.0f))
+    {
+        if (pending.count >= RecordedTraversal::PointLimit)
+            return false;
+        pending.points[pending.count++] = point;
+    }
+    pending.lastPosition = point;
+    pending.observedAt = now;
+    return true;
+}
+
+bool Waypoint::CompleteRecordedTraversal(RouteRecording& route, RouteSample& landing, edict_t* player)
+{
+    const RecordedTraversal& pending = route.pending;
+    if (route.count >= RouteRecording::SampleLimit || pending.count < 3)
+        return false;
+    const Vector delta = pending.points[pending.count - 1] - pending.points[0];
+    switch (pending.kind)
+    {
+    case TraversalKind::Jump:
+        if (!(delta.GetLengthSquared2D() >= SquaredF(16.0f) && delta.GetLengthSquared2D() <= SquaredF(250.0f)) ||
+            !(delta.z >= -48.0f))
+            return false;
+        break;
+    case TraversalKind::Ladder:
+        if (pending.count < 4 || cabsf(pending.points[pending.count - 2].z - pending.points[1].z) < 24.0f)
+            return false;
+        break;
+    case TraversalKind::Drop:
+        if (!(delta.z <= -32.0f && delta.z >= -160.0f) || !(player->v.health >= pending.health))
+            return false;
+        break;
+    case TraversalKind::Walk:
+        return false;
+    }
+    if (!route.traversals.Push(pending))
+        return false;
+    landing.traversal = route.traversals.GetElementNumber() - 1;
+    return true;
+}
+
+void Waypoint::SampleWaypointRoute(edict_t* player, bool authorized)
+{
+    if (!OwnsEditDraft(player) || m_editDraft->route.state != WaypointRouteState::Recording)
+        return;
+    RouteRecording& route = m_editDraft->route;
+    if (!authorized)
+    {
+        EndRouteSegment(route);
+        route.state = WaypointRouteState::Paused;
+        return;
+    }
+    const float now = engine->GetTime();
+    RouteSample sample{};
+    const bool grounded = GetRouteSample(player, sample);
+    if (!grounded)
+    {
+        const bool eligible = IsValidPlayer(player) && player->v.deadflag == DEAD_NO && player->v.health > 0.0f &&
+            player->v.waterlevel < 2;
+        const bool climbing = eligible && player->v.movetype == MOVETYPE_FLY;
+        const bool airborne = eligible && player->v.movetype == MOVETYPE_WALK && !(player->v.flags & FL_ONGROUND);
+        RecordedTraversal& pending = route.pending;
+        const float elapsed = now - route.observedAt;
+        TraversalKind kind = TraversalKind::Walk;
+        if (climbing)
+            kind = TraversalKind::Ladder;
+        else if (airborne && (route.jumpPressed || (player->v.button & IN_JUMP)) && player->v.velocity.z > 0.0f)
+            kind = TraversalKind::Jump;
+        else if (airborne && player->v.velocity.z <= 0.0f)
+            kind = TraversalKind::Drop;
+        if (pending.kind == TraversalKind::Walk && kind != TraversalKind::Walk && route.observing &&
+            elapsed >= 0.0f && elapsed <= 0.25f && route.count < RouteRecording::SampleLimit - 1)
+        {
+            AddRouteSample(route, route.last);
+            pending = RecordedTraversal{};
+            pending.kind = kind;
+            pending.takeoff = route.count - 1;
+            const RouteSample& start = route.samples[pending.takeoff];
+            pending.lastPosition = JumpHullOrigin(start.origin, start.flags);
+            if (kind == TraversalKind::Ladder)
+                pending.lastPosition.z += 18.0f;
+            pending.points[pending.count++] = pending.lastPosition;
+            pending.startedAt = pending.observedAt = route.observedAt;
+            pending.health = player->v.health;
+            route.observing = false;
+        }
+        if (pending.kind == TraversalKind::Ladder && airborne && now - pending.observedAt <= 0.25f)
+            return; // Brief airborne transition from top rung to the landing.
+        const bool onTraversal = pending.kind == TraversalKind::Ladder ? climbing :
+            pending.kind != TraversalKind::Walk && airborne;
+        if (!onTraversal || !CaptureTraversalFrame(pending, player, now, false))
+            EndRouteSegment(route);
+        return;
+    }
+
+    if (route.pending.kind != TraversalKind::Walk)
+    {
+        const bool complete = CaptureTraversalFrame(route.pending, player, now, true) &&
+            CompleteRecordedTraversal(route, sample, player);
+        route.pending.kind = TraversalKind::Walk;
+        route.observing = complete;
+        route.observedAt = now;
+        route.last = sample;
+    }
+    const float elapsed = now - route.observedAt;
+    if (route.observing && (!(elapsed >= 0.0f && elapsed <= 0.25f) ||
+        (sample.origin - route.last.origin).GetLengthSquared() > SquaredF(cmaxf(48.0f, 1024.0f * elapsed))))
+        EndRouteSegment(route);
+
+    sample.startsSegment = !route.observing;
+    if (sample.startsSegment || sample.traversal >= 0 || route.last.flags != sample.flags ||
+        (sample.origin - route.samples[route.count - 1].origin).GetLengthSquared() >= SquaredF(20.0f))
+        AddRouteSample(route, sample);
+    route.last = sample;
+    route.last.startsSegment = false;
+    route.last.traversal = -1;
+    route.observing = true;
+    route.jumpPressed = (player->v.button & IN_JUMP) != 0;
+    route.observedAt = now;
+    if (route.count >= RouteRecording::SampleLimit)
+    {
+        EndRouteSegment(route);
+        route.state = WaypointRouteState::Paused;
+        PrintWaypointLine(player, "Route sampling limit reached. Finish or discard the recording.");
+    }
+}
+
+std::unique_ptr<Waypoint::RoutePlan> Waypoint::BuildRoutePlan(edict_t* player)
+{
+    EditDraft& draft = *m_editDraft;
+    RouteRecording& route = draft.route;
+    std::unique_ptr<RoutePlan> plan(new(std::nothrow) RoutePlan);
+    if (plan)
+        plan->paths.reset(new(std::nothrow) Path[Const_MaxWaypoints]);
+    if (!plan || !plan->paths)
+    {
+        PrintWaypointLine(player, "Could not allocate a route preview.");
+        return nullptr;
+    }
+    Path* paths = plan->paths.get();
+    std::copy(draft.paths, draft.paths + draft.count, paths);
+    plan->count = draft.count;
+    plan->addedLinks = 0;
+    plan->jumpLegs = 0;
+    plan->ladderLegs = 0;
+    plan->dropLegs = 0;
+
+    const auto samplePath = [&](int sample) {
+        Path path{};
+        path.origin = route.samples[sample].origin;
+        path.flags = route.samples[sample].flags;
+        std::fill(path.index, path.index + Const_MaxPathIndex, int16{-1});
+        return path;
+    };
+    const auto resolve = [&](const Path& path, float reuseRadius) {
+        int nearest = -1;
+        float distance = SquaredF(reuseRadius);
+        for (int i = 0; i < plan->count; ++i)
+        {
+            const Path& candidate = paths[i];
+            if (draft.deleted[i] || (candidate.flags & WAYPOINT_LIFT) ||
+                ((candidate.flags ^ path.flags) & (WAYPOINT_CROUCH | WAYPOINT_LADDER)) ||
+                cabsf(candidate.origin.z - path.origin.z) > 12.0f)
+                continue;
+            const float separation = (candidate.origin - path.origin).GetLengthSquared();
+            if (separation <= distance && (separation <= 1.0f ||
+                (CanWalkDraftLink(path, candidate, player) && CanWalkDraftLink(candidate, path, player))))
+            {
+                distance = separation;
+                nearest = i;
+            }
+        }
+        if (nearest >= 0)
+            return nearest;
+        if (plan->count >= Const_MaxWaypoints || !plan->edits.Push(DraftEdit{}))
+            return -1;
+        paths[plan->count] = path;
+        return plan->count++;
+    };
+
+    edict_t* world = INDEXENT(0);
+    for (int start = 0; start < route.count;)
+    {
+        int end = start + 1;
+        while (end < route.count && !route.samples[end].startsSegment)
+            ++end;
+        const int last = end - 1;
+        if (last == start)
+        {
+            start = end;
+            continue;
+        }
+
+        const int previousCount = plan->count;
+        const int previousEdits = plan->edits.GetElementNumber();
+        const int previousLegs = plan->legs.GetElementNumber();
+        int from = resolve(samplePath(start), route.samples[start + 1].traversal >= 0 ? 1.0f : 40.0f);
+        if (from < 0)
+        {
+            PrintWaypointLine(player, "Could not add the start of a recorded segment to the draft.");
+            return nullptr;
+        }
+        for (int anchor = start; anchor < last;)
+        {
+            const Path origin = samplePath(anchor);
+            const Vector forward = (route.samples[anchor + 1].origin - origin.origin).Normalize();
+            const Vector side(-forward.y * 32.0f, forward.x * 32.0f, 0.0f);
+            const bool open = world != nullptr && origin.flags == 0 && side.GetLengthSquared() > 1.0f &&
+                HasClearLevelWalk(origin.origin, origin.origin + side, world, player) &&
+                HasClearLevelWalk(origin.origin, origin.origin - side, world, player);
+            const float spacing = open ? 144.0f : 72.0f;
+            int next = anchor + 1;
+            while (next < last)
+            {
+                const RouteSample& before = route.samples[next - 1];
+                const RouteSample& current = route.samples[next];
+                const RouteSample& after = route.samples[next + 1];
+                const Vector in = current.origin - before.origin;
+                const Vector out = after.origin - current.origin;
+                if (before.flags != current.flags || current.flags != after.flags ||
+                    current.traversal >= 0 || after.traversal >= 0 ||
+                    cabsf(out.z) > 12.0f || (in.Normalize() | out.Normalize()) < 0.82f ||
+                    (after.origin - origin.origin).GetLengthSquared() > SquaredF(spacing))
+                    break;
+                ++next;
+            }
+            while (next > anchor + 1 && route.samples[next].traversal < 0 && !CanWalkDraftLink(origin, samplePath(next), player))
+                --next;
+
+            const int traversalIndex = route.samples[next].traversal;
+            const RecordedTraversal* traversal = traversalIndex >= 0 ? &route.traversals[traversalIndex] : nullptr;
+            const auto kind = traversal ? traversal->kind : TraversalKind::Walk;
+            const bool nextIsTakeoff = next < last && route.samples[next + 1].traversal >= 0;
+            const int to = resolve(samplePath(next), traversal || nextIsTakeoff ? 1.0f : next == last ? 40.0f : 16.0f);
+            if (to < 0)
+            {
+                PrintWaypointLine(player, "Could not add a recorded waypoint to the draft.");
+                return nullptr;
+            }
+            anchor = next;
+            if (from == to)
+                continue;
+            DraftEdit edit{};
+            edit.kind = DraftEditKind::Links;
+            const auto addLink = [&](int source, int target, uint16 flags, bool required) {
+                Path& path = paths[source];
+                auto* limit = path.index + Const_MaxPathIndex;
+                const auto* existing = std::find(path.index, limit, target);
+                if (existing != limit)
+                    return flags == 0 || path.connectionFlags[existing - path.index] == flags ||
+                        (flags == PATHFLAG_LADDER && path.connectionFlags[existing - path.index] == 0);
+                const int slot = FindDraftLinkSlot(path, draft.deleted);
+                if (slot < 0)
+                    return !required;
+                edit.links[edit.linkCount++] = {source, slot, path.index[slot], static_cast<int16>(target),
+                    path.connectionFlags[slot], flags};
+                path.index[slot] = static_cast<int16>(target);
+                path.connectionFlags[slot] = flags;
+                return true;
+            };
+            if (kind == TraversalKind::Ladder)
+            {
+                Path body = samplePath(next);
+                body.flags = WAYPOINT_LADDER;
+                body.origin = traversal->points[1];
+                const int mount = resolve(body, 1.0f);
+                body.origin = traversal->points[traversal->count - 2];
+                const int dismount = resolve(body, 1.0f);
+                if (mount < 0 || dismount < 0 || mount == dismount)
+                {
+                    PrintWaypointLine(player, "Could not place both ladder anchors.");
+                    return nullptr;
+                }
+                const int chain[] = {from, mount, dismount, to};
+                for (int i = 1; i < ARRAYSIZE_HLSDK(chain); ++i)
+                {
+                    const int a = chain[i - 1];
+                    const int b = chain[i];
+                    if (!CanClimbDraftLink(paths[a], paths[b], player) || !addLink(a, b, PATHFLAG_LADDER, true))
+                    {
+                        PrintWaypointLine(player, "Recorded ladder segment #%d -> #%d has a blocked or invalid mount, climb, or exit.", a, b);
+                        return nullptr;
+                    }
+                    if (CanClimbDraftLink(paths[b], paths[a], player))
+                        addLink(b, a, PATHFLAG_LADDER, false);
+                }
+            }
+            else
+            {
+                uint16 flags = 0;
+                if (traversal)
+                {
+                    const bool jump = kind == TraversalKind::Jump;
+                    flags = jump ? PATHFLAG_JUMP : PATHFLAG_DROP;
+                    bool clear = jump ? CanJumpDraftLink(paths[from], paths[to], player) :
+                        CanDropDraftLink(paths[from], paths[to], player);
+                    const bool crouch = jump || (paths[to].flags & WAYPOINT_CROUCH);
+                    const Vector stance(0.0f, 0.0f, crouch ? 0.0f : 18.0f);
+                    for (int i = 1; clear && i < traversal->count; ++i)
+                        clear = DraftTraversalSweep(traversal->points[i - 1] + stance, traversal->points[i] + stance,
+                            crouch ? head_hull : human_hull, player);
+                    if (!clear)
+                    {
+                        PrintWaypointLine(player, "Recorded %s #%d -> #%d lacks clearance or exceeds the %s limits.",
+                            jump ? "jump" : "drop", from, to, jump ? "jump" : "drop");
+                        return nullptr;
+                    }
+                }
+                else if (!CanWalkDraftLink(paths[from], paths[to], player))
+                {
+                    PrintWaypointLine(player, "Recorded leg #%d -> #%d is blocked. Record a clearer route or split the segment.", from, to);
+                    return nullptr;
+                }
+                if (!addLink(from, to, flags, true))
+                {
+                    PrintWaypointLine(player, "Waypoint #%d has no compatible outgoing slot for this link to #%d.", from, to);
+                    return nullptr;
+                }
+                if (!traversal && CanWalkDraftLink(paths[to], paths[from], player))
+                    addLink(to, from, 0, false);
+            }
+            if ((edit.linkCount != 0 && !plan->edits.Push(edit)) || !plan->legs.Push(RouteLeg{from, to, traversalIndex}))
+            {
+                PrintWaypointLine(player, "Could not store the recorded route preview.");
+                return nullptr;
+            }
+            plan->addedLinks += edit.linkCount;
+            plan->jumpLegs += kind == TraversalKind::Jump;
+            plan->dropLegs += kind == TraversalKind::Drop;
+            plan->ladderLegs += kind == TraversalKind::Ladder;
+            from = to;
+        }
+        if (plan->legs.GetElementNumber() == previousLegs)
+        {
+            plan->count = previousCount;
+            plan->edits.RemoveAt(previousEdits, plan->edits.GetElementNumber() - previousEdits);
+        }
+        start = end;
+    }
+    if (plan->legs.IsEmpty())
+    {
+        PrintWaypointLine(player, "The recording has no route legs to accept. Record more movement.");
+        return nullptr;
+    }
+    return plan;
+}
+
+bool Waypoint::ShowRoutePlan(edict_t* player)
+{
+    EditDraft& draft = *m_editDraft;
+    RoutePlan& plan = *draft.route.plan;
+    constexpr int displayLimit = 24;
+    PrintWaypointLine(player, "Route preview: %d legs, %d new waypoints, %d new directed links. Showing up to %d beams.",
+        plan.legs.GetElementNumber(), plan.count - draft.count, plan.addedLinks, displayLimit);
+    if (plan.jumpLegs > 0)
+        PrintWaypointLine(player, "%d recorded one-way jump links. Jump arcs are shown in amber.", plan.jumpLegs);
+    if (plan.ladderLegs > 0)
+        PrintWaypointLine(player, "%d recorded ladders. Ladder routes are shown in green.", plan.ladderLegs);
+    if (plan.dropLegs > 0)
+        PrintWaypointLine(player, "%d recorded one-way drops. Drop routes are shown in magenta.", plan.dropLegs);
+    if (g_sendMessage && g_modelIndexArrow > 0)
+    {
+        int displayed = 0;
+        for (int i = 0; i < plan.legs.GetElementNumber() && displayed < displayLimit; ++i)
+        {
+            const RouteLeg& leg = plan.legs[i];
+            if (leg.traversal < 0)
+                continue;
+            const RecordedTraversal& traversal = draft.route.traversals[leg.traversal];
+            const Color color = traversal.kind == TraversalKind::Ladder ? Color(90, 255, 110, 255) :
+                traversal.kind == TraversalKind::Drop ? Color(255, 100, 220, 255) : Color(255, 192, 60, 255);
+            for (int step = 1; step <= 4 && displayed < displayLimit; ++step)
+            {
+                const int first = (step - 1) * (traversal.count - 1) / 4;
+                const int last = step * (traversal.count - 1) / 4;
+                if (first != last)
+                {
+                    engine->DrawLine(player, traversal.points[first], traversal.points[last],
+                        color, 5, 0, 0, 35, LINE_ARROW);
+                    ++displayed;
+                }
+            }
+        }
+        for (int i = 0; i < plan.legs.GetElementNumber() && displayed < displayLimit; ++i)
+        {
+            const RouteLeg& leg = plan.legs[i];
+            if (leg.traversal >= 0)
+                continue;
+            engine->DrawLine(player, plan.paths[leg.from].origin, plan.paths[leg.to].origin,
+                Color(80, 220, 255, 255), 5, 0, 0, 35, LINE_ARROW);
+            ++displayed;
+        }
+    }
+    return true;
+}
+
+bool Waypoint::RetryRecordedTraversal(edict_t* player)
+{
+    RouteRecording& route = m_editDraft->route;
+    const int index = route.traversals.GetElementNumber() - 1;
+    const RecordedTraversal& last = route.traversals[index];
+    const int takeoffIndex = last.takeoff;
+    const char* label = last.kind == TraversalKind::Ladder ? "ladder approach" :
+        last.kind == TraversalKind::Drop ? "drop ledge" : "jump takeoff";
+    const RouteSample takeoff = route.samples[takeoffIndex];
+    RouteSample current{};
+    if (!GetRouteSample(player, current) || current.flags != takeoff.flags ||
+        (current.origin - takeoff.origin).GetLengthSquared() > SquaredF(24.0f))
+    {
+        PrintWaypointLine(player, "Return to the last %s at (%.1f, %.1f, %.1f) to retry it.",
+            label, takeoff.origin.x, takeoff.origin.y, takeoff.origin.z);
+        return false;
+    }
+    route.count = takeoffIndex + 1;
+    route.traversals.RemoveAt(index);
+    route.plan.reset();
+    route.state = WaypointRouteState::Recording;
+    route.observedAt = engine->GetTime();
+    route.last = takeoff;
+    route.last.startsSegment = false;
+    route.last.traversal = -1;
+    route.observing = true;
+    route.jumpPressed = false;
+    route.pending.kind = TraversalKind::Walk;
+    PrintWaypointLine(player, "Retrying from the last %s. The route up to that point is kept.", label);
+    return true;
+}
+
+bool Waypoint::AcceptRoutePlan(edict_t* player)
+{
+    EditDraft& draft = *m_editDraft;
+    RoutePlan& plan = *draft.route.plan;
+    if (plan.edits.IsEmpty())
+    {
+        draft.route = RouteRecording{};
+        PrintWaypointLine(player, "The draft already covers this route.");
+        return true;
+    }
+    if (!CommitDraftPlan(player, plan))
+        return false;
+    draft.route = RouteRecording{};
+    PrintWaypointLine(player, "Accepted the route as one draft edit. Review and apply the draft to publish it.");
+    return true;
+}
+
+bool Waypoint::CommitDraftPlan(edict_t* player, DraftPlan& plan)
+{
+    EditDraft& draft = *m_editDraft;
+    const int count = plan.edits.GetElementNumber();
+    if (count == 0)
+        return false;
+    if (count > 2 * Const_MaxWaypoints - draft.historyCursor)
+    {
+        PrintWaypointLine(player, "The proposed changes would exceed the draft edit limit.");
+        return false;
+    }
+    plan.edits[0].batchSize = count;
+    plan.edits[count - 1].batchSize = count;
+    if (!draft.history.InsertAt(draft.historyCursor, plan.edits))
+    {
+        PrintWaypointLine(player, "Could not add the proposed changes to the draft history.");
+        return false;
+    }
+    const int start = draft.historyCursor;
+    const int finish = start + count;
+    draft.history.RemoveAt(finish, draft.history.GetElementNumber() - finish);
+    if (plan.count > draft.count)
+        std::copy(plan.paths.get() + draft.count, plan.paths.get() + plan.count, draft.paths + draft.count);
+    ReplayDraftHistory(true);
+    return true;
+}
+
+bool Waypoint::PerformRouteAction(edict_t* player, WaypointRouteAction action)
+{
+    if (!IsValidPlayer(player) || (player->v.flags & FL_FAKECLIENT))
+    {
+        PrintWaypointLine(player, "Use ebot wp record from an in-game admin console.");
+        return false;
+    }
+    if (action == WaypointRouteAction::Start && !m_editDraft)
+    {
+        RouteSample sample{};
+        if (!GetRouteSample(player, sample))
+        {
+            PrintWaypointLine(player, "Stand on walkable ground before starting a route recording.");
+            return false;
+        }
+        if (!StartEditDraft(player))
+            return false;
+    }
+    if (!OwnsEditDraft(player))
+    {
+        PrintWaypointLine(player, "Only the waypoint draft owner can record a route.");
+        return false;
+    }
+
+    RouteRecording& route = m_editDraft->route;
+    if ((m_editDraft->fill.plan || m_editDraft->optimization) && action == WaypointRouteAction::Start)
+    {
+        PrintWaypointLine(player, "Accept or discard the pending fill or optimization before recording a route.");
+        return false;
+    }
+    switch (action)
+    {
+    case WaypointRouteAction::Start:
+    case WaypointRouteAction::Resume:
+    {
+        const bool start = action == WaypointRouteAction::Start;
+        if ((start && route.state != WaypointRouteState::Idle) ||
+            (!start && (route.state != WaypointRouteState::Paused || route.count >= RouteRecording::SampleLimit)))
+            break;
+        RouteSample sample{};
+        if (!GetRouteSample(player, sample))
+        {
+            PrintWaypointLine(player, "Stand on walkable ground to record a route.");
+            return false;
+        }
+        route.state = WaypointRouteState::Recording;
+        SampleWaypointRoute(player, true);
+        PrintWaypointLine(player, start ? "Route recording started." : "Route recording resumed on a new segment.");
+        return true;
+    }
+    case WaypointRouteAction::Pause:
+        if (route.state != WaypointRouteState::Recording)
+            break;
+        EndRouteSegment(route);
+        route.state = WaypointRouteState::Paused;
+        PrintWaypointLine(player, "Route recording paused.");
+        return true;
+    case WaypointRouteAction::Finish:
+        if (route.state != WaypointRouteState::Recording && route.state != WaypointRouteState::Paused)
+            break;
+        if (route.state == WaypointRouteState::Recording)
+            SampleWaypointRoute(player, true);
+        EndRouteSegment(route);
+        route.state = WaypointRouteState::Ready;
+        route.plan = BuildRoutePlan(player);
+        return route.plan && ShowRoutePlan(player);
+    case WaypointRouteAction::Preview:
+        if (route.state != WaypointRouteState::Ready)
+            break;
+        if (!route.plan)
+            route.plan = BuildRoutePlan(player);
+        return route.plan && ShowRoutePlan(player);
+    case WaypointRouteAction::Accept:
+        if (route.state == WaypointRouteState::Ready && route.plan)
+            return AcceptRoutePlan(player);
+        break;
+    case WaypointRouteAction::Discard:
+        if (route.state == WaypointRouteState::Idle)
+            break;
+        route = RouteRecording{};
+        PrintWaypointLine(player, "Route recording discarded.");
+        return true;
+    case WaypointRouteAction::RetryTraversal:
+        if (route.state == WaypointRouteState::Ready && !route.traversals.IsEmpty())
+            return RetryRecordedTraversal(player);
+        break;
+    }
+    PrintWaypointLine(player, "That action is unavailable in the current recording state.");
+    return false;
+}
+
+static constexpr float FillGridSpacing = 32.0f;
+static constexpr float FillHeightMargin = 24.0f;
+static constexpr int FillBlocked = -1;
+static constexpr int FillAllocationFailed = -2;
+
+static bool PointInBounds(const Vector& minimum, const Vector& maximum, const Vector& point)
+{
+    return point.x >= minimum.x && point.x <= maximum.x && point.y >= minimum.y && point.y <= maximum.y &&
+        point.z >= minimum.z && point.z <= maximum.z;
+}
+
+bool Waypoint::GetDraftAimFloor(edict_t* player, Vector& floor)
+{
+    if (player->v.deadflag != DEAD_NO || !(player->v.health > 0.0f))
+        return false;
+    const Vector eye = GetEntityOrigin(player) + player->v.view_ofs;
+    MakeVectors(player->v.v_angle);
+    TraceResult trace{};
+    TraceLine(eye, eye + g_pGlobals->v_forward * 2048.0f, true, false, player, &trace);
+    const edict_t* world = INDEXENT(0);
+    floor = trace.vecEndPos;
+    return world != nullptr && trace.pHit == world && !trace.fStartSolid && !trace.fAllSolid &&
+        trace.flFraction >= 0.0f && trace.flFraction < 1.0f && trace.vecPlaneNormal.z >= 0.7f &&
+        cabsf(floor.x) <= 32768.0f && cabsf(floor.y) <= 32768.0f && cabsf(floor.z) <= 32768.0f;
+}
+
+bool Waypoint::MarkDraftAreaCorner(edict_t* player)
+{
+    Vector corner;
+    if (!GetDraftAimFloor(player, corner))
+    {
+        PrintWaypointLine(player, "Aim at a solid map floor to mark an area corner.");
+        return false;
+    }
+    if (!OwnsEditDraft(player))
+        return false;
+    EditDraft& draft = *m_editDraft;
+    if (draft.areaMarks == 2)
+        draft.areaMarks = 0;
+    draft.areaCorners[draft.areaMarks++] = corner;
+    PrintWaypointLine(player, "Marked area corner %d of 2 at (%.1f, %.1f, %.1f).",
+        draft.areaMarks, corner.x, corner.y, corner.z);
+    if (g_sendMessage && g_modelIndexLaser > 0)
+        engine->DrawLine(player, corner, corner + Vector(0.0f, 0.0f, 32.0f),
+            Color(80, 220, 255, 255), 6, 0, 0, 30, LINE_SIMPLE);
+    return true;
+}
+
+bool Waypoint::UseDraftArea(edict_t* player, bool floorOnly, bool select)
+{
+    EditDraft& draft = *m_editDraft;
+    if (draft.areaMarks != 2)
+    {
+        PrintWaypointLine(player, "Mark two opposite corners first.");
+        return false;
+    }
+    const Vector& a = draft.areaCorners[0];
+    const Vector& b = draft.areaCorners[1];
+    constexpr float floorTolerance = 18.0f;
+    constexpr float boxTolerance = 4.0f;
+    const Vector minimum(cminf(a.x, b.x), cminf(a.y, b.y),
+        floorOnly ? a.z - floorTolerance : cminf(a.z, b.z) - boxTolerance);
+    const Vector maximum(cmaxf(a.x, b.x), cmaxf(a.y, b.y),
+        floorOnly ? a.z + floorTolerance : cmaxf(a.z, b.z) + boxTolerance);
+    if (minimum.x == maximum.x || minimum.y == maximum.y)
+    {
+        PrintWaypointLine(player, "The corners must span an area in both horizontal directions.");
+        return false;
+    }
+
+    int matches = 0;
+    for (int i = 0; i < draft.count; ++i)
+    {
+        const Path& path = draft.paths[i];
+        const float hullHeight = (path.flags & WAYPOINT_CROUCH) ? 18.0f : 36.0f;
+        const bool inside = !draft.deleted[i] &&
+            PointInBounds(minimum, maximum, path.origin - Vector(0.0f, 0.0f, hullHeight));
+        matches += inside;
+        if (select)
+            draft.selected[i] = inside;
+    }
+    PrintWaypointLine(player, select ? "Selected %d waypoints in the %s." : "%d waypoints in the %s.",
+        matches, floorOnly ? "area around the first corner's floor" : "marked box");
+    if (g_sendMessage && g_modelIndexLaser > 0)
+    {
+        const Vector bottom[] = {minimum, Vector(maximum.x, minimum.y, minimum.z),
+            Vector(maximum.x, maximum.y, minimum.z), Vector(minimum.x, maximum.y, minimum.z)};
+        const Vector height(0.0f, 0.0f, maximum.z - minimum.z);
+        const Color color(80, 220, 255, 255);
+        for (int i = 0; i < 4; ++i)
+        {
+            const Vector& from = bottom[i];
+            const Vector& to = bottom[(i + 1) % 4];
+            engine->DrawLine(player, from, to, color, 4, 0, 0, 30, LINE_SIMPLE);
+            engine->DrawLine(player, from + height, to + height, color, 4, 0, 0, 30, LINE_SIMPLE);
+            engine->DrawLine(player, from, from + height, color, 4, 0, 0, 30, LINE_SIMPLE);
+        }
+    }
+    return true;
+}
+
+bool Waypoint::SampleFillFloor(edict_t* player, const Vector& floor, Path& path)
+{
+    const Vector above(0.0f, 0.0f, 4.0f);
+    if (POINT_CONTENTS(floor + above) != CONTENTS_EMPTY)
+        return false;
+
+    path = Path{};
+    std::fill(path.index, path.index + Const_MaxPathIndex, int16{-1});
+    path.origin = floor + Vector(0.0f, 0.0f, 36.0f);
+    if (HasDraftRouteGround(path, player))
+        return true;
+    path.origin.z -= 18.0f;
+    path.flags = WAYPOINT_CROUCH;
+    return HasDraftRouteGround(path, player);
+}
+
+bool Waypoint::PrepareDraftWalkPair(edict_t* player, const Path* paths, const bool* deleted, int from, int to, DraftEdit& edit)
+{
+    if (from == to)
+        return true;
+    if (!CanWalkDraftLink(paths[from], paths[to], player) || !CanWalkDraftLink(paths[to], paths[from], player))
+        return false;
+
+    edit.kind = DraftEditKind::Links;
+    const int nodes[] = {from, to};
+    for (int direction = 0; direction < 2; ++direction)
+    {
+        const int source = nodes[direction];
+        const int target = nodes[1 - direction];
+        const Path& path = paths[source];
+        const auto* end = path.index + Const_MaxPathIndex;
+        const auto* existing = std::find(path.index, end, target);
+        if (existing != end)
+        {
+            if (path.connectionFlags[existing - path.index] != 0)
+                return false;
+            continue;
+        }
+        const int slot = FindDraftLinkSlot(path, deleted);
+        if (slot < 0)
+            return false;
+        edit.links[edit.linkCount++] = {source, slot, path.index[slot], static_cast<int16>(target),
+            path.connectionFlags[slot], 0};
+    }
+    return true;
+}
+
+bool Waypoint::StageDraftLinks(DraftPlan& plan, const DraftEdit& edit)
+{
+    if (edit.linkCount == 0)
+        return true;
+    if (!plan.edits.Push(edit))
+        return false;
+    for (int i = 0; i < edit.linkCount; ++i)
+    {
+        const DraftLink& link = edit.links[i];
+        Path& source = plan.paths[link.source];
+        source.index[link.slot] = link.after;
+        source.connectionFlags[link.slot] = link.afterFlags;
+    }
+    plan.addedLinks += edit.linkCount;
+    return true;
+}
+
+bool Waypoint::BridgeDraftWaypoints(edict_t* player, int target)
+{
+    const EditDraft& draft = *m_editDraft;
+    const int start = draft.marked;
+    const auto floorOf = [](const Path& path) {
+        return path.origin - Vector(0.0f, 0.0f, (path.flags & WAYPOINT_CROUCH) ? 18.0f : 36.0f);
+    };
+    const Vector from = floorOf(draft.paths[start]);
+    const Vector delta = floorOf(draft.paths[target]) - from;
+    const float length = delta.GetLength();
+    if (!(length > 1.0f && length <= 768.0f))
+    {
+        PrintWaypointLine(player, "A walking bridge needs different endpoints within 768 units.");
+        return false;
+    }
+    const int legs = static_cast<int>(std::ceil(length / 96.0f));
+    if (legs - 1 > Const_MaxWaypoints - draft.count)
+    {
+        PrintWaypointLine(player, "The bridge would exceed the waypoint limit.");
+        return false;
+    }
+
+    DraftPlan plan{};
+    plan.count = draft.count;
+    plan.paths.reset(new(std::nothrow) Path[draft.count + legs - 1]);
+    if (!plan.paths)
+    {
+        PrintWaypointLine(player, "Could not allocate the bridge workspace.");
+        return false;
+    }
+    std::copy(draft.paths, draft.paths + draft.count, plan.paths.get());
+    int previous = start;
+    for (int step = 1; step <= legs; ++step)
+    {
+        int next = target;
+        if (step < legs)
+        {
+            Vector floor;
+            const Vector expected = from + delta * (static_cast<float>(step) / static_cast<float>(legs));
+            next = plan.count;
+            if (!FindDraftFloor(expected, 24.0f, 32.0f, player, floor) ||
+                !SampleFillFloor(player, floor, plan.paths[next]))
+            {
+                PrintWaypointLine(player, "Bridge step %d has no supported walking position.", step);
+                return false;
+            }
+            if (!plan.edits.Push(DraftEdit{}))
+            {
+                PrintWaypointLine(player, "Could not stage the bridge.");
+                return false;
+            }
+            ++plan.count;
+        }
+        DraftEdit links{};
+        if (!PrepareDraftWalkPair(player, plan.paths.get(), draft.deleted, previous, next, links))
+        {
+            PrintWaypointLine(player, "Bridge segment %d needs a clear two-way walk and available link slots.", step);
+            return false;
+        }
+        if (!StageDraftLinks(plan, links))
+        {
+            PrintWaypointLine(player, "Could not stage the bridge links.");
+            return false;
+        }
+        previous = next;
+    }
+    if (plan.edits.IsEmpty())
+    {
+        PrintWaypointLine(player, "The endpoints already have a two-way walking link.");
+        return false;
+    }
+    if (!CommitDraftPlan(player, plan))
+        return false;
+    PrintWaypointLine(player, "Bridged #%d and #%d with %d intermediate waypoints in one draft edit.", start, target, legs - 1);
+    return true;
+}
+
+int Waypoint::StageFillCell(edict_t* player, FillPlan& plan, const Path& sample, int parent, float reuse)
+{
+    int nearest = -1;
+    float nearestDistance = SquaredF(reuse);
+    for (int i = 0; i < plan.count; ++i)
+    {
+        const Path& existing = plan.paths[i];
+        const Vector floor = existing.origin - Vector(0.0f, 0.0f, (existing.flags & WAYPOINT_CROUCH) ? 18.0f : 36.0f);
+        if (m_editDraft->deleted[i] || (existing.flags & (WAYPOINT_LADDER | WAYPOINT_LIFT | WAYPOINT_JUMP)) ||
+            ((existing.flags ^ sample.flags) & WAYPOINT_CROUCH) ||
+            !PointInBounds(plan.minimum, plan.maximum, floor) ||
+            cabsf(existing.origin.z - sample.origin.z) > 12.0f)
+            continue;
+        const float distance = (existing.origin - sample.origin).GetLengthSquared();
+        if (distance <= nearestDistance)
+        {
+            nearest = i;
+            nearestDistance = distance;
+        }
+    }
+
+    if (nearest >= 0)
+    {
+        const Path& candidate = plan.paths[nearest];
+        const bool walkable = nearestDistance <= 1.0f ||
+            (CanWalkDraftLink(sample, candidate, player) && CanWalkDraftLink(candidate, sample, player));
+        DraftEdit links{};
+        if (walkable && (parent < 0 || PrepareDraftWalkPair(player, plan.paths.get(), m_editDraft->deleted, parent, nearest, links)))
+            return StageDraftLinks(plan, links) ? nearest : FillAllocationFailed;
+        if (nearestDistance <= SquaredF(4.0f))
+            return FillBlocked;
+    }
+    if (plan.count >= Const_MaxWaypoints)
+    {
+        plan.capacityLimited = true;
+        return FillBlocked;
+    }
+
+    const int index = plan.count;
+    plan.paths[index] = sample;
+    DraftEdit links{};
+    if (parent >= 0 && !PrepareDraftWalkPair(player, plan.paths.get(), m_editDraft->deleted, parent, index, links))
+        return FillBlocked;
+    if (!plan.edits.Push(DraftEdit{}) || !StageDraftLinks(plan, links))
+        return FillAllocationFailed;
+    ++plan.count;
+    return index;
+}
+
+bool Waypoint::StartFillPreview(edict_t* player, const Vector& seed)
+{
+    EditDraft& draft = *m_editDraft;
+    FillSelection& fill = draft.fill;
+    const Vector& a = fill.corners[0];
+    const Vector& b = fill.corners[1];
+    const Vector minimum(cminf(a.x, b.x), cminf(a.y, b.y), cminf(a.z, b.z) - FillHeightMargin);
+    const Vector maximum(cmaxf(a.x, b.x), cmaxf(a.y, b.y), cmaxf(a.z, b.z) + FillHeightMargin);
+    const float maxSpan = FillGridSpacing * (FillPlan::AxisLimit - 1);
+    const Vector size = maximum - minimum;
+    if (size.x < FillGridSpacing || size.y < FillGridSpacing || size.x > maxSpan || size.y > maxSpan)
+    {
+        PrintWaypointLine(player, "Mark opposite corners with sides between %.0f and %.0f units.", FillGridSpacing, maxSpan);
+        return false;
+    }
+    if (!PointInBounds(minimum, maximum, seed))
+    {
+        PrintWaypointLine(player, "Aim at a walkable floor inside the marked area.");
+        return false;
+    }
+    Path path{};
+    if (!SampleFillFloor(player, seed, path))
+    {
+        PrintWaypointLine(player, "The seed has no supported standing or crouching position.");
+        return false;
+    }
+
+    std::unique_ptr<FillPlan> plan(new(std::nothrow) FillPlan);
+    if (plan)
+        plan->paths.reset(new(std::nothrow) Path[Const_MaxWaypoints]);
+    if (!plan || !plan->paths)
+    {
+        PrintWaypointLine(player, "Could not allocate the waypoint fill preview.");
+        return false;
+    }
+    plan->seed = seed;
+    plan->minimum = minimum;
+    plan->maximum = maximum;
+    plan->firstX = static_cast<int>(std::ceil((minimum.x - seed.x) / FillGridSpacing));
+    plan->firstY = static_cast<int>(std::ceil((minimum.y - seed.y) / FillGridSpacing));
+    plan->width = static_cast<int>(std::floor((maximum.x - seed.x) / FillGridSpacing)) - plan->firstX + 1;
+    plan->height = static_cast<int>(std::floor((maximum.y - seed.y) / FillGridSpacing)) - plan->firstY + 1;
+    if (plan->width < 1 || plan->width > FillPlan::AxisLimit || plan->height < 1 || plan->height > FillPlan::AxisLimit)
+        return false;
+    plan->count = draft.count;
+    plan->addedLinks = 0;
+    std::copy(draft.paths, draft.paths + draft.count, plan->paths.get());
+
+    const int origin = -plan->firstY * plan->width - plan->firstX;
+    const int anchor = StageFillCell(player, *plan, path, -1, 32.0f);
+    if (anchor < 0)
+    {
+        PrintWaypointLine(player, "Could not place or reuse a waypoint at the fill seed.");
+        return false;
+    }
+    plan->cells[origin].sample = path;
+    plan->cells[origin].floor = seed.z;
+    plan->cells[origin].anchor = anchor;
+    plan->queue[plan->visited++] = origin;
+    fill.plan = std::move(plan);
+    PrintWaypointLine(player, "Building the waypoint fill preview.");
+    return true;
+}
+
+WaypointFillStatus Waypoint::GetFillStatus(edict_t* player) const
+{
+    if (!OwnsEditDraft(player))
+        return {0, false, false, false};
+    const FillSelection& fill = m_editDraft->fill;
+    const FillPlan* plan = fill.plan.get();
+    return {fill.count, plan && plan->building, plan && !plan->building,
+        plan && !plan->building && plan->edits.GetElementNumber() > 0};
+}
+
+edict_t* Waypoint::GetFillPlayer() const
+{
+    if (!m_editDraft || !m_editDraft->fill.plan || !m_editDraft->fill.plan->building)
+        return nullptr;
+    edict_t* player = INDEXENT(m_editDraft->ownerIndex);
+    return OwnsEditDraft(player) ? player : nullptr;
+}
+
+bool Waypoint::AdvanceFill(edict_t* player, bool authorized)
+{
+    if (!OwnsEditDraft(player) || !m_editDraft->fill.plan || !m_editDraft->fill.plan->building)
+        return false;
+    if (!authorized)
+    {
+        m_editDraft->fill.plan.reset();
+        return true;
+    }
+    FillPlan& plan = *m_editDraft->fill.plan;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
+    edict_t* world = INDEXENT(0);
+    constexpr int directions[][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+    for (int processed = 0; processed < 4 && plan.cursor < plan.visited; ++processed)
+    {
+        const int current = plan.queue[plan.cursor++];
+        const FillCell& cell = plan.cells[current];
+        const int x = current % plan.width;
+        const int y = current / plan.width;
+        bool open = world != nullptr && !(cell.sample.flags & WAYPOINT_CROUCH);
+        for (const auto& direction : directions)
+        {
+            const Vector offset(direction[0] * 28.0f, direction[1] * 28.0f, 0.0f);
+            if (open)
+                open = HasClearLevelWalk(cell.sample.origin, cell.sample.origin + offset, world, player);
+        }
+        for (const auto& direction : directions)
+        {
+            for (int stride = open ? 2 : 1; stride > 0; --stride)
+            {
+                const int nextX = x + direction[0] * stride;
+                const int nextY = y + direction[1] * stride;
+                if (nextX < 0 || nextX >= plan.width || nextY < 0 || nextY >= plan.height)
+                    continue;
+                const int next = nextY * plan.width + nextX;
+                FillCell& target = plan.cells[next];
+                int anchor = target.anchor;
+                if (anchor < 0)
+                {
+                    const Vector probe(plan.seed.x + (plan.firstX + nextX) * FillGridSpacing,
+                        plan.seed.y + (plan.firstY + nextY) * FillGridSpacing, cell.floor);
+                    TraceResult floor{};
+                    TraceLine(probe + Vector(0.0f, 0.0f, 18.0f), probe - Vector(0.0f, 0.0f, 22.0f),
+                        true, false, player, &floor);
+                    if (floor.pHit != world || world == nullptr || floor.fStartSolid || floor.fAllSolid ||
+                        !(floor.flFraction >= 0.0f && floor.flFraction < 1.0f) || !(floor.vecPlaneNormal.z >= 0.7f) ||
+                        !PointInBounds(plan.minimum, plan.maximum, floor.vecEndPos))
+                        continue;
+                    Path sample{};
+                    if (!SampleFillFloor(player, floor.vecEndPos, sample) ||
+                        !CanWalkDraftLink(cell.sample, sample, player) || !CanWalkDraftLink(sample, cell.sample, player))
+                        continue;
+                    anchor = StageFillCell(player, plan, sample, cell.anchor, stride == 2 ? 32.0f : 20.0f);
+                    if (anchor >= 0)
+                    {
+                        target.sample = sample;
+                        target.floor = floor.vecEndPos.z;
+                        target.anchor = anchor;
+                        plan.queue[plan.visited++] = next;
+                    }
+                }
+                else
+                {
+                    if (cabsf(cell.floor - target.floor) > 22.0f)
+                        continue;
+                    DraftEdit links{};
+                    if (!PrepareDraftWalkPair(player, plan.paths.get(), m_editDraft->deleted, cell.anchor, anchor, links))
+                        continue;
+                    if (!StageDraftLinks(plan, links))
+                        anchor = FillAllocationFailed;
+                }
+                if (anchor == FillAllocationFailed)
+                {
+                    m_editDraft->fill.plan.reset();
+                    PrintWaypointLine(player, "Fill preview ran out of memory. The draft is unchanged.");
+                    return true;
+                }
+                if (anchor >= 0)
+                    break;
+            }
+        }
+        if (std::chrono::steady_clock::now() >= deadline)
+            break;
+    }
+    if (plan.cursor < plan.visited)
+        return false;
+    if (plan.visited == 1 && plan.addedLinks == 0)
+    {
+        plan.count = m_editDraft->count;
+        plan.edits.RemoveAt(0, plan.edits.GetElementNumber());
+    }
+    plan.building = false;
+    ShowFillPreview(player);
+    return true;
+}
+
+bool Waypoint::ShowFillPreview(edict_t* player)
+{
+    const EditDraft& draft = *m_editDraft;
+    FillPlan& plan = *draft.fill.plan;
+    PrintWaypointLine(player, "Fill preview: %d reachable cells, %d new waypoints, %d new directed links.",
+        plan.visited, plan.count - draft.count, plan.addedLinks);
+    if (plan.capacityLimited)
+        PrintWaypointLine(player, "The waypoint limit left part of the area without new points.");
+
+    if (g_sendMessage && g_modelIndexArrow > 0)
+    {
+        constexpr int displayLimit = 20;
+        int beams = 0;
+        for (int i = 0; i < plan.edits.GetElementNumber() && beams < displayLimit; ++i)
+        {
+            const DraftEdit& edit = plan.edits[i];
+            if (edit.linkCount == 0)
+                continue;
+            const DraftLink& link = edit.links[0];
+            engine->DrawLine(player, plan.paths[link.source].origin, plan.paths[link.after].origin,
+                Color(80, 255, 180, 255), 5, 0, 0, 35, LINE_ARROW);
+            ++beams;
+        }
+    }
+    return true;
+}
+
+bool Waypoint::PerformFillAction(edict_t* player, WaypointFillAction action)
+{
+    if (!IsValidPlayer(player) || (player->v.flags & FL_FAKECLIENT))
+    {
+        PrintWaypointLine(player, "Use ebot wp fill from an in-game admin console.");
+        return false;
+    }
+    Vector aimedFloor;
+    if (action == WaypointFillAction::Mark || action == WaypointFillAction::Seed)
+    {
+        if (!GetDraftAimFloor(player, aimedFloor))
+        {
+            PrintWaypointLine(player, "Aim at a solid map floor for this fill action.");
+            return false;
+        }
+    }
+    if (!m_editDraft && action == WaypointFillAction::Mark && !StartEditDraft(player))
+        return false;
+    if (!OwnsEditDraft(player))
+    {
+        PrintWaypointLine(player, "Only the waypoint draft owner can fill an area. Mark a corner to start a draft.");
+        return false;
+    }
+    if (m_editDraft->route.state != WaypointRouteState::Idle || m_editDraft->optimization)
+    {
+        PrintWaypointLine(player, "Accept or discard the pending route or optimization before filling an area.");
+        return false;
+    }
+    FillSelection& fill = m_editDraft->fill;
+    switch (action)
+    {
+    case WaypointFillAction::Mark:
+        fill.plan.reset();
+        if (fill.count == 2)
+            fill.count = 0;
+        fill.corners[fill.count++] = aimedFloor;
+        PrintWaypointLine(player, fill.count == 1 ? "First fill corner marked. Mark the opposite corner." :
+            "Fill area marked. Aim inside it to choose the seed.");
+        if (g_sendMessage && g_modelIndexLaser > 0)
+            engine->DrawLine(player, aimedFloor, aimedFloor + Vector(0.0f, 0.0f, 32.0f),
+                Color(80, 255, 180, 255), 6, 0, 0, 25, LINE_SIMPLE);
+        return true;
+    case WaypointFillAction::Seed:
+        if (fill.count == 2)
+            return StartFillPreview(player, aimedFloor);
+        PrintWaypointLine(player, "Mark two opposite corners before seeding the fill.");
+        return false;
+    case WaypointFillAction::Preview:
+        if (fill.plan && !fill.plan->building)
+            return ShowFillPreview(player);
+        break;
+    case WaypointFillAction::Accept:
+        if (fill.plan && !fill.plan->building && !fill.plan->edits.IsEmpty())
+        {
+            if (!CommitDraftPlan(player, *fill.plan))
+                return false;
+            fill = FillSelection{};
+            PrintWaypointLine(player, "Accepted the fill as one draft edit. Review and apply the draft to publish it.");
+            return true;
+        }
+        break;
+    case WaypointFillAction::Discard:
+        fill = FillSelection{};
+        PrintWaypointLine(player, "Waypoint fill discarded.");
+        return true;
+    }
+    PrintWaypointLine(player, "That action is unavailable in the current fill state.");
+    return false;
+}
+
+const char* Waypoint::GetOptimizationPassName(WaypointOptimizationPass pass)
+{
+    switch (pass)
+    {
+    case WaypointOptimizationPass::Open: return "open";
+    case WaypointOptimizationPass::Corridor: return "corridor";
+    case WaypointOptimizationPass::Duplicates: return "duplicates";
+    case WaypointOptimizationPass::Radius: return "radius";
+    case WaypointOptimizationPass::Links: return "links";
+    case WaypointOptimizationPass::All: return "all";
+    }
+    return "";
+}
+
+WaypointOptimizationStatus Waypoint::GetOptimizationStatus(edict_t* player) const
+{
+    if (!OwnsEditDraft(player) || !m_editDraft->optimization)
+        return {false, false, 0, 0.0f, 0, false, false};
+    const OptimizationPlan& plan = *m_editDraft->optimization;
+    return {plan.building, !plan.building, plan.removals, plan.maxDetour,
+        plan.changes.GetElementNumber(), !m_editDraft->optimization->edits.IsEmpty(), plan.selection != nullptr};
+}
+
+bool Waypoint::GetOptimizationChange(edict_t* player, int row, WaypointOptimizationChange& change) const
+{
+    if (!OwnsEditDraft(player) || !m_editDraft->optimization || m_editDraft->optimization->building)
+        return false;
+    return m_editDraft->optimization->changes.GetAt(row, change);
+}
+
+edict_t* Waypoint::GetOptimizationPlayer() const
+{
+    if (!m_editDraft || !m_editDraft->optimization || !m_editDraft->optimization->building)
+        return nullptr;
+    edict_t* player = INDEXENT(m_editDraft->ownerIndex);
+    return OwnsEditDraft(player) ? player : nullptr;
+}
+
+bool Waypoint::StartOptimizationPreview(edict_t* player, const char* passArgument, bool selectedOnly)
+{
+    if (g_analyzewaypoints || m_paths != m_activePaths)
+    {
+        PrintWaypointLine(player, "Wait for waypoint analysis to finish before optimizing.");
+        return false;
+    }
+    auto pass = WaypointOptimizationPass::Open;
+    if (!IsNullString(passArgument))
+    {
+        int i = 0;
+        const int last = static_cast<int>(WaypointOptimizationPass::All);
+        while (i <= last && cstricmp(passArgument, GetOptimizationPassName(static_cast<WaypointOptimizationPass>(i))) != 0)
+            ++i;
+        if (i > last)
+        {
+            PrintWaypointLine(player, "Choose open, corridor, duplicates, radius, links, or all.");
+            return false;
+        }
+        pass = static_cast<WaypointOptimizationPass>(i);
+    }
+    EditDraft& draft = *m_editDraft;
+    if (selectedOnly && std::find(draft.selected, draft.selected + draft.count, true) == draft.selected + draft.count)
+    {
+        PrintWaypointLine(player, "Select waypoints before starting a selection-only optimizer pass.");
+        return false;
+    }
+    std::unique_ptr<OptimizationPlan> plan(new(std::nothrow) OptimizationPlan);
+    if (!plan)
+    {
+        PrintWaypointLine(player, "Could not allocate the optimizer preview.");
+        return false;
+    }
+    plan->count = draft.count;
+    plan->pass = pass;
+    plan->stage = pass == WaypointOptimizationPass::All ? WaypointOptimizationPass::Open : pass;
+    plan->paths.reset(new(std::nothrow) Path[draft.count]);
+    if (!plan->paths)
+    {
+        PrintWaypointLine(player, "Could not allocate the optimizer workspace.");
+        return false;
+    }
+    if (selectedOnly)
+    {
+        plan->selection.reset(new(std::nothrow) bool[draft.count]);
+        if (!plan->selection)
+        {
+            PrintWaypointLine(player, "Could not copy the waypoint selection.");
+            return false;
+        }
+        std::copy(draft.selected, draft.selected + draft.count, plan->selection.get());
+    }
+    std::copy(draft.paths, draft.paths + draft.count, plan->paths.get());
+    std::copy(draft.deleted, draft.deleted + draft.count, plan->remove);
+    ProtectOpenGroundLinks(draft.count, plan->protectedLinks, [&](int index) -> const Path* {
+        return index >= 0 && index < draft.count && !draft.deleted[index] ? &draft.paths[index] : nullptr;
+    });
+    std::copy(plan->protectedLinks, plan->protectedLinks + draft.count, plan->keep);
+    draft.optimization = std::move(plan);
+    PrintWaypointLine(player, "Building the %s optimizer preview for %s.",
+        GetOptimizationPassName(pass), selectedOnly ? "the selected waypoints" : "the whole draft");
+    return true;
+}
+
+bool Waypoint::StageOptimizationRemoval(edict_t* player, OptimizationPlan& plan, int index, bool duplicates)
+{
+    const Path& candidate = plan.paths[index];
+    if (plan.keep[index] || !IsOrdinaryWalkWaypoint(candidate))
+        return true;
+
+    int neighbors[Const_MaxPathIndex];
+    int count = 0;
+    int retained = -1;
+    float nearest = SquaredF(12.0f);
+    const auto considerDuplicate = [&](int next) {
+        if (next < 0 || next == index || plan.remove[next] || !IsOrdinaryWalkWaypoint(plan.paths[next]))
+            return;
+        const Vector offset = plan.paths[next].origin - candidate.origin;
+        const float distance = offset.GetLengthSquared();
+        if (distance <= nearest && cabsf(offset.z) <= 4.0f)
+        {
+            nearest = distance;
+            retained = next;
+        }
+    };
+    for (const int next : candidate.index)
+    {
+        if (next < 0 || plan.remove[next])
+            continue;
+        const Path& path = plan.paths[next];
+        if (!IsOrdinaryWalkWaypoint(path) || cabsf(path.origin.z - candidate.origin.z) > 4.0f ||
+            std::find(neighbors, neighbors + count, next) != neighbors + count)
+            return true;
+        neighbors[count++] = next;
+        if (duplicates)
+            considerDuplicate(next);
+    }
+    if (duplicates)
+    {
+        // Points can overlap without a direct link between them. A shared walking
+        // neighbor gives a local candidate without merging separate route networks.
+        if (retained < 0)
+            for (int i = 0; i < count; ++i)
+                for (int slot = 0; slot < Const_MaxPathIndex; ++slot)
+                    if (plan.paths[neighbors[i]].connectionFlags[slot] == 0)
+                        considerDuplicate(plan.paths[neighbors[i]].index[slot]);
+        if (retained < 0 || !HasDraftRouteGround(candidate, player) || !HasDraftRouteGround(plan.paths[retained], player) ||
+            (nearest > 1.0f && !HasClearLevelWalk(candidate.origin, plan.paths[retained].origin, INDEXENT(0), player)))
+            return true;
+    }
+    else
+    {
+        if (count != 2)
+            return true;
+        const Vector first = plan.paths[neighbors[0]].origin - candidate.origin;
+        const Vector second = plan.paths[neighbors[1]].origin - candidate.origin;
+        if (first.GetLengthSquared() < SquaredF(12.0f) || second.GetLengthSquared() < SquaredF(12.0f) ||
+            (first.Normalize() | second.Normalize()) > -0.985f)
+            return true;
+        retained = neighbors[0];
+        const Vector& from = plan.paths[retained].origin;
+        const Vector& to = plan.paths[neighbors[1]].origin;
+        if ((to - from).GetLengthSquared() > SquaredF(144.0f) || !HasClearLevelWalk(from, to, INDEXENT(0), player))
+            return true;
+    }
+
+    DraftEdit replacement{};
+    replacement.kind = DraftEditKind::Links;
+    const Path original = plan.paths[retained];
+    plan.remove[index] = true;
+    bool canReplace = true;
+    for (int i = 0; i < count && canReplace; ++i)
+    {
+        if (neighbors[i] == retained)
+            continue;
+        DraftEdit pair{};
+        canReplace = PrepareDraftWalkPair(player, plan.paths.get(), plan.remove, retained, neighbors[i], pair);
+        if (!canReplace)
+            break;
+        for (int j = 0; j < pair.linkCount; ++j)
+        {
+            const DraftLink& link = pair.links[j];
+            replacement.links[replacement.linkCount++] = link;
+            if (link.source == retained)
+            {
+                plan.paths[retained].index[link.slot] = link.after;
+                plan.paths[retained].connectionFlags[link.slot] = link.afterFlags;
+            }
+        }
+    }
+    plan.paths[retained] = original;
+    if (!canReplace)
+    {
+        plan.remove[index] = false;
+        return true;
+    }
+
+    float detour = 0.0f;
+    for (int i = 0; i < count; ++i)
+        for (int j = i + 1; j < count; ++j)
+        {
+            const Vector a = plan.paths[neighbors[i]].origin;
+            const Vector b = plan.paths[neighbors[j]].origin;
+            const float before = (a - candidate.origin).GetLength() + (b - candidate.origin).GetLength();
+            const float after = (a - original.origin).GetLength() + (b - original.origin).GetLength();
+            detour = cmaxf(detour, after - before);
+        }
+    DraftEdit removal{};
+    removal.kind = DraftEditKind::Delete;
+    removal.index = index;
+    if (!StageDraftLinks(plan, replacement) || !plan.edits.Push(removal) ||
+        !plan.changes.Push(WaypointOptimizationChange{index, retained, detour, WaypointOptimizationChangeKind::Remove}))
+        return false;
+    for (int i = 0; i < count; ++i)
+        plan.keep[neighbors[i]] = true;
+    plan.keep[retained] = true;
+    ++plan.removals;
+    plan.maxDetour = cmaxf(plan.maxDetour, detour);
+    return true;
+}
+
+bool Waypoint::StageOptimizationRadius(edict_t* player, OptimizationPlan& plan, int index)
+{
+    Path& path = plan.paths[index];
+    edict_t* world = INDEXENT(0);
+    if (world == nullptr || plan.protectedLinks[index] || !IsOrdinaryWalkWaypoint(path))
+        return true;
+    float limit = 64.0f;
+    bool linked = false;
+    for (const int next : path.index)
+    {
+        if (next < 0 || plan.remove[next])
+            continue;
+        linked = true;
+        limit = cminf(limit, (plan.paths[next].origin - path.origin).GetLength() * 0.5f);
+    }
+    if (!linked)
+        return true;
+    for (const int radius : {64, 48, 32, 16, 8})
+    {
+        if (radius > limit || radius <= path.radius)
+            continue;
+        bool clear = true;
+        // Navigation chooses targets in a square, so check the corners and the floor between them.
+        for (int y = -radius; y <= radius && clear; y += 16)
+        {
+            const float x = static_cast<float>(radius);
+            const float row = static_cast<float>(y);
+            const Vector from = path.origin + Vector(-x, row, 0.0f);
+            const Vector to = path.origin + Vector(x, row, 0.0f);
+            clear = HasClearLevelWalk(path.origin, from, world, player) &&
+                HasClearLevelWalk(from, to, world, player);
+        }
+        if (!clear)
+            continue;
+        DraftEdit edit = MakeDraftUpdate(index, path);
+        edit.afterRadius = static_cast<uint8_t>(radius);
+        if (!plan.edits.Push(edit) || !plan.changes.Push(WaypointOptimizationChange{index, path.radius,
+                static_cast<float>(radius), WaypointOptimizationChangeKind::Radius}))
+            return false;
+        path.radius = edit.afterRadius;
+        break;
+    }
+    return true;
+}
+
+bool Waypoint::InspectOptimizationLinks(edict_t* player, OptimizationPlan& plan, int index)
+{
+    const Path& from = plan.paths[index];
+    constexpr uint32 traversalFlags = WAYPOINT_LADDER | WAYPOINT_LIFT | WAYPOINT_JUMP;
+    for (int slot = 0; slot < Const_MaxPathIndex; ++slot)
+    {
+        const int next = from.index[slot];
+        if (next < 0 || plan.remove[next] || from.connectionFlags[slot] != 0)
+            continue;
+        const Path& to = plan.paths[next];
+        const Vector offset = to.origin - from.origin;
+        if (((from.flags | to.flags) & traversalFlags) || offset.GetLengthSquared() > SquaredF(256.0f))
+            continue;
+        if (!CanWalkDraftLink(from, to, player))
+        {
+            if (!plan.changes.Push(WaypointOptimizationChange{index, next, 0.0f, WaypointOptimizationChangeKind::BlockedLink}))
+                return false;
+        }
+        else if (cabsf(offset.z) <= 4.0f && FindDraftLinkSlot(to, plan.remove) >= 0 &&
+            std::find(to.index, to.index + Const_MaxPathIndex, index) == to.index + Const_MaxPathIndex &&
+            CanWalkDraftLink(to, from, player))
+        {
+            if (!plan.changes.Push(WaypointOptimizationChange{next, index, 0.0f, WaypointOptimizationChangeKind::MissingReverse}))
+                return false;
+        }
+    }
+    return true;
+}
+
+bool Waypoint::AdvanceOptimization(edict_t* player, bool authorized)
+{
+    if (!OwnsEditDraft(player) || !m_editDraft->optimization || !m_editDraft->optimization->building)
+        return false;
+    EditDraft& draft = *m_editDraft;
+    if (!authorized)
+    {
+        draft.optimization.reset();
+        return true;
+    }
+    OptimizationPlan& plan = *draft.optimization;
+    const auto getNode = [&](int index) -> const Path* {
+        return index >= 0 && index < plan.count && !plan.remove[index] ? &plan.paths[index] : nullptr;
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
+    for (int visits = 0; visits < 24 && plan.cursor < plan.count; ++visits)
+    {
+        const int index = plan.cursor++;
+        bool staged = true;
+        if (!plan.remove[index] && (!plan.selection || plan.selection[index]))
+        {
+            switch (plan.stage)
+            {
+            case WaypointOptimizationPass::Open:
+            {
+                OpenWaypointChoice choice;
+                if (plan.keep[index] || !FindRedundantOpenWaypoint(index, getNode, player, true, choice))
+                    break;
+                DraftEdit edit{};
+                edit.kind = DraftEditKind::Delete;
+                edit.index = index;
+                staged = plan.edits.Push(edit) && plan.changes.Push(WaypointOptimizationChange{index, choice.retained,
+                    choice.detour, WaypointOptimizationChangeKind::Remove});
+                plan.remove[index] = true;
+                for (int i = 0; i < choice.count; ++i)
+                    plan.keep[choice.neighbors[i]] = true;
+                ++plan.removals;
+                plan.maxDetour = cmaxf(plan.maxDetour, choice.detour);
+                break;
+            }
+            case WaypointOptimizationPass::Corridor:
+            case WaypointOptimizationPass::Duplicates:
+                staged = StageOptimizationRemoval(player, plan, index, plan.stage == WaypointOptimizationPass::Duplicates);
+                break;
+            case WaypointOptimizationPass::Radius:
+                staged = StageOptimizationRadius(player, plan, index);
+                break;
+            case WaypointOptimizationPass::Links:
+                staged = InspectOptimizationLinks(player, plan, index);
+                break;
+            case WaypointOptimizationPass::All:
+                break;
+            }
+        }
+        if (!staged)
+        {
+            draft.optimization.reset();
+            PrintWaypointLine(player, "Optimizer preview ran out of memory. The draft is unchanged.");
+            return true;
+        }
+        if (std::chrono::steady_clock::now() >= deadline)
+            break;
+    }
+    if (plan.cursor < plan.count)
+        return false;
+    if (plan.pass == WaypointOptimizationPass::All && plan.stage != WaypointOptimizationPass::Links)
+    {
+        plan.stage = static_cast<WaypointOptimizationPass>(static_cast<int>(plan.stage) + 1);
+        plan.cursor = 0;
+        return false;
+    }
+    plan.building = false;
+    ShowOptimizationPreview(player, nullptr);
+    return true;
+}
+
+bool Waypoint::ShowOptimizationPreview(edict_t* player, const char* pageArgument)
+{
+    EditDraft& draft = *m_editDraft;
+    OptimizationPlan& plan = *draft.optimization;
+    const int count = plan.changes.GetElementNumber();
+    const int pages = cmax(1, (count + WaypointOptimizationPageSize - 1) / WaypointOptimizationPageSize);
+    long page = 1;
+    if (!IsNullString(pageArgument))
+    {
+        char* end = nullptr;
+        page = strtol(pageArgument, &end, 10);
+        if (end == pageArgument || *end != '\0' || page < 1 || page > pages)
+        {
+            PrintWaypointLine(player, "Choose an optimizer preview page from 1 to %d.", pages);
+            return false;
+        }
+    }
+    const int start = (static_cast<int>(page) - 1) * WaypointOptimizationPageSize;
+    for (int i = start; i < cmin(start + WaypointOptimizationPageSize, count); ++i)
+    {
+        const WaypointOptimizationChange& change = plan.changes[i];
+        const bool isLink = change.kind == WaypointOptimizationChangeKind::BlockedLink ||
+            change.kind == WaypointOptimizationChangeKind::MissingReverse;
+        switch (change.kind)
+        {
+        case WaypointOptimizationChangeKind::Remove:
+            PrintWaypointLine(player, "Remove #%d, keep nearby #%d. Longest added local detour: %.1f units.",
+                change.index, change.target, change.value);
+            break;
+        case WaypointOptimizationChangeKind::Radius:
+            PrintWaypointLine(player, "Waypoint #%d radius %d -> %.0f.", change.index, change.target, change.value);
+            break;
+        case WaypointOptimizationChangeKind::BlockedLink:
+            PrintWaypointLine(player, "Review #%d -> #%d. The link failed the walking check.", change.index, change.target);
+            break;
+        case WaypointOptimizationChangeKind::MissingReverse:
+            PrintWaypointLine(player, "Review missing reverse #%d -> #%d. Both directions pass the walking check.",
+                change.index, change.target);
+            break;
+        }
+        if (g_sendMessage && g_modelIndexLaser > 0)
+        {
+            const Vector origin = draft.paths[change.index].origin;
+            const Vector offset(0.0f, 0.0f, 18.0f);
+            if (isLink)
+                engine->DrawLine(player, origin + offset, draft.paths[change.target].origin + offset,
+                    Color(255, 165, 64, 255), 7, 0, 0, 35, LINE_SIMPLE);
+            else
+                engine->DrawLine(player, origin - offset, origin + offset,
+                    change.kind == WaypointOptimizationChangeKind::Radius ? Color(80, 220, 255, 255) : Color(255, 80, 80, 255),
+                    7, 0, 0, 35, LINE_SIMPLE);
+        }
+    }
+    PrintWaypointLine(player, "Optimizer preview: %d findings, %d removals, max local detour %.1f units (page %d of %d).",
+        count, plan.removals, plan.maxDetour, static_cast<int>(page), pages);
+    return true;
+}
+
+bool Waypoint::PerformOptimizationAction(edict_t* player, WaypointOptimizationAction action, const char* page)
+{
+    if (!IsValidPlayer(player) || (player->v.flags & FL_FAKECLIENT))
+    {
+        PrintWaypointLine(player, "Use ebot wp optimize from an in-game admin console.");
+        return false;
+    }
+    if (action == WaypointOptimizationAction::Spacing)
+    {
+        bool enabled = !ebot_analyze_optimize_spacing.GetBool();
+        if (!IsNullString(page))
+        {
+            if (cstricmp(page, "on") == 0)
+                enabled = true;
+            else if (cstricmp(page, "off") == 0)
+                enabled = false;
+            else
+            {
+                PrintWaypointLine(player, "Usage: ebot wp optimize spacing [on|off]");
+                return false;
+            }
+        }
+        ebot_analyze_optimize_spacing.SetInt(enabled ? 1 : 0);
+        PrintWaypointLine(player, "Adaptive spacing %s for the next waypoint analysis.", enabled ? "enabled" : "disabled");
+        return true;
+    }
+    if (!m_editDraft && action == WaypointOptimizationAction::Preview && !StartEditDraft(player))
+        return false;
+    if (!OwnsEditDraft(player))
+    {
+        PrintWaypointLine(player, "Only the waypoint draft owner can optimize the draft.");
+        return false;
+    }
+    EditDraft& draft = *m_editDraft;
+    if (draft.route.state != WaypointRouteState::Idle || draft.fill.plan)
+    {
+        PrintWaypointLine(player, "Accept or discard the pending route or fill before optimizing.");
+        return false;
+    }
+    switch (action)
+    {
+    case WaypointOptimizationAction::Preview:
+    case WaypointOptimizationAction::PreviewSelected:
+        return StartOptimizationPreview(player, page, action == WaypointOptimizationAction::PreviewSelected);
+    case WaypointOptimizationAction::Show:
+        if (draft.optimization && !draft.optimization->building)
+            return ShowOptimizationPreview(player, page);
+        break;
+    case WaypointOptimizationAction::Accept:
+        if (draft.optimization && !draft.optimization->building && !draft.optimization->edits.IsEmpty())
+        {
+            if (!CommitDraftPlan(player, *draft.optimization))
+                return false;
+            draft.optimization.reset();
+            PrintWaypointLine(player, "Accepted the optimizer changes as one draft edit. Review and apply the draft to publish it.");
+            return true;
+        }
+        break;
+    case WaypointOptimizationAction::Discard:
+        if (draft.optimization)
+        {
+            draft.optimization.reset();
+            PrintWaypointLine(player, "Optimizer preview discarded.");
+            return true;
+        }
+        break;
+    case WaypointOptimizationAction::Spacing:
+        break;
+    }
+    if (!draft.optimization)
+        PrintWaypointLine(player, "Build an optimizer preview first.");
+    else if (draft.optimization->building)
+        PrintWaypointLine(player, "The optimizer preview is still building.");
+    else
+        PrintWaypointLine(player, "This preview has no edits to accept.");
+    return false;
+}
+
+bool Waypoint::ValidateEditDraft(edict_t* player)
+{
+    EditDraft& draft = *m_editDraft;
+    const int count = draft.count;
+    int survivingBaseNodes = 0;
+    int live = 0;
+    int first = -1;
+    for (int i = 0; i < count; ++i)
+    {
+        if (draft.deleted[i])
+            continue;
+        ++live;
+        survivingBaseNodes += i < draft.baseCount;
+        if (first < 0)
+            first = i;
+    }
+    if (live < 2)
+    {
+        PrintWaypointLine(player, "Link at least two waypoints before applying a new graph.");
+        return false;
+    }
+    // Each reverse entry refers to an outgoing slot. Division gives its source.
+    std::unique_ptr<int[]> reverse(new(std::nothrow) int[count * (2 + Const_MaxPathIndex)]);
+    std::unique_ptr<bool[]> visited(new(std::nothrow) bool[count]);
+    if (!reverse || !visited)
+    {
+        PrintWaypointLine(player, "Could not allocate draft validation workspace.");
+        return false;
+    }
+    int* heads = reverse.get();
+    int* next = heads + count;
+    int* queue = next + count * Const_MaxPathIndex;
+    const auto sameGeometry = [](const Path& original, const Path& current) {
+        constexpr uint32 geometryFlags = WAYPOINT_CROUCH | WAYPOINT_LADDER | WAYPOINT_LIFT;
+        const auto changes = original.flags ^ current.flags;
+        return original.origin == current.origin && !(changes & geometryFlags) &&
+            !((current.flags & WAYPOINT_CROUCH) && (changes & WAYPOINT_CAMP));
+    };
+    std::fill(heads, heads + count, -1);
+    for (int i = 0; i < count; ++i)
+    {
+        if (draft.deleted[i])
+            continue;
+        const Path& path = draft.paths[i];
+        if (const char* error = ValidateWaypoint(path, i, count))
+        {
+            PrintWaypointLine(player, "Invalid draft waypoint #%d: %s.", i, error);
+            return false;
+        }
+        for (int slot = 0; slot < Const_MaxPathIndex; ++slot)
+        {
+            const int destination = path.index[slot];
+            if (destination < 0 || draft.deleted[destination])
+                continue;
+            const int edge = i * Const_MaxPathIndex + slot;
+            next[edge] = heads[destination];
+            heads[destination] = edge;
+
+            const Path& target = draft.paths[destination];
+            if (i < draft.baseCount && destination < draft.baseCount)
+            {
+                const Path& original = *m_activePaths[i];
+                const Path& originalTarget = *m_activePaths[destination];
+                if (original.index[slot] == destination && original.connectionFlags[slot] == path.connectionFlags[slot] &&
+                    sameGeometry(original, path) && sameGeometry(originalTarget, target))
+                    continue;
+            }
+            const uint16 flags = path.connectionFlags[slot];
+            if (flags != 0 && flags != PATHFLAG_JUMP && flags != PATHFLAG_DROP && flags != PATHFLAG_LADDER)
+            {
+                PrintWaypointLine(player, "Draft link #%d -> #%d requires special traversal. Restore the endpoints or edit the link.", i, destination);
+                return false;
+            }
+            if (!CheckDraftTraversal(path, target, flags, player))
+            {
+                const char* kind = flags == 0 ? "link" : flags == PATHFLAG_LADDER ? "ladder link" : DraftTraversalName(flags);
+                PrintWaypointLine(player, "Draft %s #%d -> #%d is blocked or no longer walkable.",
+                    kind, i, destination);
+                return false;
+            }
+        }
+    }
+
+    const auto firstUnreachable = [&](bool backwards) {
+        std::fill(visited.get(), visited.get() + count, false);
+        int size = 0;
+        const auto enqueue = [&](int index) {
+            if (!visited[index])
+            {
+                visited[index] = true;
+                queue[size++] = index;
+            }
+        };
+        if (survivingBaseNodes > 0)
+        {
+            for (int i = 0; i < draft.baseCount; ++i)
+                if (!draft.deleted[i])
+                    enqueue(i);
+        }
+        else
+            enqueue(first);
+        for (int cursor = 0; cursor < size; ++cursor)
+        {
+            const int index = queue[cursor];
+            if (backwards)
+            {
+                for (int edge = heads[index]; edge >= 0; edge = next[edge])
+                    enqueue(edge / Const_MaxPathIndex);
+            }
+            else
+            {
+                for (const int destination : draft.paths[index].index)
+                    if (destination >= 0 && !draft.deleted[destination])
+                        enqueue(destination);
+            }
+        }
+        for (int i = survivingBaseNodes > 0 ? draft.baseCount : 0; i < count; ++i)
+            if (!draft.deleted[i] && !visited[i])
+                return i;
+        return -1;
+    };
+    const int unreachable = firstUnreachable(false);
+    const int noReturn = firstUnreachable(true);
+    if (unreachable >= 0 || noReturn >= 0)
+    {
+        if (unreachable >= 0)
+            PrintWaypointLine(player, "No route to new draft waypoint #%d.", unreachable);
+        if (noReturn >= 0)
+            PrintWaypointLine(player, "No return route from new draft waypoint #%d.", noReturn);
+        return false;
+    }
+    if (!ValidateDraftOriginalRoutes(player))
+        return false;
+    PrintWaypointLine(player, "Waypoint draft is valid (%d waypoints).", live);
+    return true;
+}
+
+bool Waypoint::ValidateDraftOriginalRoutes(edict_t* player) const
+{
+    const EditDraft& draft = *m_editDraft;
+    std::unique_ptr<bool[]> marks(new(std::nothrow) bool[draft.count * 2]);
+    std::unique_ptr<int[]> pending(new(std::nothrow) int[draft.count]);
+    if (!marks || !pending)
+    {
+        PrintWaypointLine(player, "Could not allocate the existing route validation workspace.");
+        return false;
+    }
+    auto* seen = marks.get();
+    auto* required = seen + draft.count;
+    auto* queue = pending.get();
+    for (int source = 0; source < draft.baseCount; ++source)
+    {
+        if (draft.deleted[source])
+            continue;
+
+        const Path& original = *m_activePaths[source];
+        const Path& current = draft.paths[source];
+        const auto changed = [&](int target) {
+            return target >= 0 && (draft.deleted[target] ||
+                std::find(current.index, current.index + Const_MaxPathIndex, target) == current.index + Const_MaxPathIndex);
+        };
+        if (!std::any_of(original.index, original.index + Const_MaxPathIndex, changed))
+            continue;
+
+        // Collapse each old path through deleted waypoints to its surviving endpoint.
+        std::fill(seen, required + draft.count, false);
+        int size = 0;
+        int requirements = 0;
+        const auto require = [&](int index) {
+            if (index < 0 || seen[index])
+                return;
+            seen[index] = true;
+            if (draft.deleted[index])
+                queue[size++] = index;
+            else
+            {
+                required[index] = true;
+                ++requirements;
+            }
+        };
+        for (const int target : original.index)
+            if (changed(target))
+                require(target);
+        for (int cursor = 0; cursor < size; ++cursor)
+            for (const int target : m_activePaths[queue[cursor]]->index)
+                require(target);
+        if (requirements == 0)
+            continue;
+
+        size = 0;
+        std::fill(seen, seen + draft.count, false);
+        const auto visit = [&](int index) {
+            if (index >= 0 && !draft.deleted[index] && !seen[index])
+            {
+                seen[index] = true;
+                queue[size++] = index;
+                requirements -= required[index];
+            }
+        };
+        visit(source);
+        for (int cursor = 0; cursor < size && requirements > 0; ++cursor)
+            for (const int target : draft.paths[queue[cursor]].index)
+                visit(target);
+        if (requirements == 0)
+            continue;
+        for (int i = 0; i < draft.baseCount; ++i)
+        {
+            if (required[i] && !seen[i])
+            {
+                PrintWaypointLine(player, "Draft would remove the existing route from #%d to #%d.", source, i);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool Waypoint::ApplyEditDraft(edict_t* player)
+{
+    if (g_analyzewaypoints || m_paths != m_activePaths)
+    {
+        PrintWaypointLine(player, "Wait for waypoint analysis to finish before applying the draft.");
+        return false;
+    }
+    if (m_editDraft->historyCursor == 0)
+    {
+        PrintWaypointLine(player, "The waypoint draft has no edits to apply.");
+        return false;
+    }
+    if (!ValidateEditDraft(player))
+        return false;
+
+    const EditDraft& draft = *m_editDraft;
+    std::unique_ptr<int[]> remap(new(std::nothrow) int[draft.count]);
+    if (!remap)
+    {
+        PrintWaypointLine(player, "Could not allocate the draft index map.");
+        return false;
+    }
+    int count = 0;
+    for (int i = 0; i < draft.count; ++i)
+        remap[i] = draft.deleted[i] ? -1 : count++;
+    std::unique_ptr<Path[]> compact(new(std::nothrow) Path[count]);
+    using OwnedPath = std::unique_ptr<Path>;
+    std::unique_ptr<OwnedPath[]> nodes(new(std::nothrow) OwnedPath[count]);
+    if (!compact || !nodes)
+    {
+        PrintWaypointLine(player, "Could not compact the waypoint draft.");
+        return false;
+    }
+    for (int i = 0; i < draft.count; ++i)
+    {
+        const int index = remap[i];
+        if (index < 0)
+            continue;
+        Path& path = compact[index];
+        path = draft.paths[i];
+        uint16 remainingFlags = 0;
+        for (int slot = 0; slot < Const_MaxPathIndex; ++slot)
+        {
+            if (path.index[slot] >= 0)
+                path.index[slot] = static_cast<int16>(remap[path.index[slot]]);
+            if (path.index[slot] < 0)
+                path.connectionFlags[slot] = 0;
+            remainingFlags |= path.connectionFlags[slot];
+        }
+        uint16 originalFlags = 0;
+        if (i < draft.baseCount)
+        {
+            for (const uint16 flags : m_activePaths[i]->connectionFlags)
+                originalFlags |= flags;
+            if ((originalFlags & PATHFLAG_JUMP) && !(remainingFlags & PATHFLAG_JUMP))
+                path.flags &= ~WAYPOINT_JUMP;
+            if ((originalFlags & PATHFLAG_DOUBLE) && !(remainingFlags & PATHFLAG_DOUBLE))
+                path.flags &= ~WAYPOINT_DJUMP;
+        }
+        if ((remainingFlags & PATHFLAG_JUMP) && !(originalFlags & PATHFLAG_JUMP))
+        {
+            path.flags |= WAYPOINT_JUMP;
+            path.radius = 0;
+        }
+        nodes[index].reset(new(std::nothrow) Path(path));
+        if (!nodes[index])
+        {
+            PrintWaypointLine(player, "Could not prepare the draft for publication.");
+            return false;
+        }
+    }
+    if (!SaveGraph(compact.get(), count, player))
+    {
+        PrintWaypointLine(player, "Could not save the waypoint draft. The draft and active graph are unchanged.");
+        return false;
+    }
+    InstallGraph(nodes.get(), count, "editor draft");
+    PrintWaypointLine(player, "Applied waypoint draft. The active graph now has %d waypoints.", count);
+    return true;
+}
+
+bool Waypoint::PerformDraftAction(edict_t* player, WaypointDraftAction action, const char* target)
+{
+    if (!IsValidPlayer(player) || (player->v.flags & FL_FAKECLIENT))
+    {
+        PrintWaypointLine(player, "Use ebot wp edit from an in-game admin console.");
+        return false;
+    }
+    if (action == WaypointDraftAction::Start)
+        return StartEditDraft(player);
+    if (!OwnsEditDraft(player))
+    {
+        PrintWaypointLine(player, m_editDraft ? "Another admin is editing a waypoint draft." :
+            "Start a waypoint draft first.");
+        return false;
+    }
+
+    EditDraft& draft = *m_editDraft;
+    if ((draft.route.state != WaypointRouteState::Idle || draft.fill.plan || draft.optimization) &&
+        action != WaypointDraftAction::Discard &&
+        action != WaypointDraftAction::Mark && action != WaypointDraftAction::Preview &&
+        action != WaypointDraftAction::PreviewLink && action != WaypointDraftAction::Validate &&
+        action != WaypointDraftAction::Select && action != WaypointDraftAction::ClearSelection &&
+        action != WaypointDraftAction::MarkRouteEnd && action != WaypointDraftAction::PreviewRoutes &&
+        action != WaypointDraftAction::MarkAreaCorner && action != WaypointDraftAction::PreviewArea &&
+        action != WaypointDraftAction::SelectArea && action != WaypointDraftAction::SelectAreaFloor &&
+        action != WaypointDraftAction::ResetArea)
+    {
+        PrintWaypointLine(player, "Accept or discard the pending preview before changing the draft.");
+        return false;
+    }
+    switch (action)
+    {
+    case WaypointDraftAction::Start:
+        break;
+    case WaypointDraftAction::Place:
+        return PlaceDraftWaypoint(player);
+    case WaypointDraftAction::Undo:
+        if (draft.historyCursor == 0)
+        {
+            PrintWaypointLine(player, "There is no draft edit to undo.");
+            return false;
+        }
+        ReplayDraftHistory(false);
+        PrintWaypointLine(player, "Undid the latest draft edit.");
+        return true;
+    case WaypointDraftAction::Redo:
+        if (draft.historyCursor == draft.history.GetElementNumber())
+        {
+            PrintWaypointLine(player, "There is no draft edit to redo.");
+            return false;
+        }
+        ReplayDraftHistory(true);
+        PrintWaypointLine(player, "Restored the draft edit.");
+        return true;
+    case WaypointDraftAction::Preview:
+    {
+        int index = draft.count - 1;
+        while (index >= draft.baseCount && draft.deleted[index])
+            --index;
+        if (index < draft.baseCount)
+        {
+            PrintWaypointLine(player, "There are no new waypoints in the draft.");
+            return false;
+        }
+        const Vector origin = draft.paths[index].origin;
+        PrintWaypointLine(player, "%d new waypoints in the draft. Latest is #%d (%.1f, %.1f, %.1f).",
+            GetDraftStatus(player).placements, index, origin.x, origin.y, origin.z);
+        if (g_sendMessage && g_modelIndexLaser > 0)
+        {
+            const Vector height(0.0f, 0.0f, 16.0f);
+            engine->DrawLine(player, origin - height, origin + height, Color(80, 220, 255, 255),
+                8, 0, 0, 25, LINE_SIMPLE);
+        }
+        return true;
+    }
+    case WaypointDraftAction::Discard:
+        CancelEditDraft(player);
+        PrintWaypointLine(player, "Waypoint draft discarded.");
+        return true;
+    case WaypointDraftAction::Validate:
+        return ValidateEditDraft(player);
+    case WaypointDraftAction::Apply:
+        return ApplyEditDraft(player);
+    case WaypointDraftAction::ClearSelection:
+        std::fill(draft.selected, draft.selected + draft.count, false);
+        PrintWaypointLine(player, "Cleared the draft selection.");
+        return true;
+    case WaypointDraftAction::MarkAreaCorner:
+        return MarkDraftAreaCorner(player);
+    case WaypointDraftAction::PreviewArea:
+        if (IsNullString(target) || cstricmp(target, "floor") == 0)
+            return UseDraftArea(player, !IsNullString(target), false);
+        PrintWaypointLine(player, "Usage: ebot wp area preview [floor]");
+        return false;
+    case WaypointDraftAction::SelectArea:
+    case WaypointDraftAction::SelectAreaFloor:
+        return UseDraftArea(player, action == WaypointDraftAction::SelectAreaFloor, true);
+    case WaypointDraftAction::ResetArea:
+        draft.areaMarks = 0;
+        PrintWaypointLine(player, "Cleared the area corners.");
+        return true;
+    case WaypointDraftAction::SetSelectedFlag:
+    case WaypointDraftAction::ClearSelectedFlag:
+        return EditSelectedDraftFlags(player, target, action == WaypointDraftAction::SetSelectedFlag);
+    case WaypointDraftAction::Move:
+    case WaypointDraftAction::Snap:
+    case WaypointDraftAction::Delete:
+    case WaypointDraftAction::ToggleFlag:
+    {
+        const int selected = action == WaypointDraftAction::ToggleFlag || IsNullString(target) ?
+            draft.marked : SelectDraftWaypoint(player, target);
+        if (selected < 0)
+        {
+            PrintWaypointLine(player, "Mark a waypoint or choose a valid waypoint index.");
+            return false;
+        }
+        return UpdateDraftWaypoint(player, selected, action, target);
+    }
+    case WaypointDraftAction::Mark:
+    case WaypointDraftAction::Connect:
+    case WaypointDraftAction::ConnectBoth:
+    case WaypointDraftAction::Disconnect:
+    case WaypointDraftAction::DisconnectBoth:
+    case WaypointDraftAction::PreviewLink:
+    case WaypointDraftAction::Select:
+    case WaypointDraftAction::MarkRouteEnd:
+    case WaypointDraftAction::PreviewRoutes:
+    case WaypointDraftAction::Bridge:
+        break;
+    }
+    const int index = action == WaypointDraftAction::PreviewRoutes && IsNullString(target) && draft.routeEnd >= 0 ?
+        draft.routeEnd : SelectDraftWaypoint(player, target);
+    if (index < 0)
+    {
+        PrintWaypointLine(player, IsNullString(target) ? "Aim at a waypoint or pass its index." : "Invalid draft waypoint index.");
+        return false;
+    }
+    if (action == WaypointDraftAction::Mark)
+    {
+        draft.marked = index;
+        PrintWaypointLine(player, "Marked draft waypoint #%d.", index);
+        return true;
+    }
+    if (action == WaypointDraftAction::MarkRouteEnd)
+    {
+        draft.routeEnd = index;
+        PrintWaypointLine(player, "Marked draft waypoint #%d as the route end.", index);
+        return true;
+    }
+    if (action == WaypointDraftAction::Select)
+    {
+        draft.selected[index] = !draft.selected[index];
+        PrintWaypointLine(player, "%s draft waypoint #%d.", draft.selected[index] ? "Selected" : "Deselected", index);
+        return true;
+    }
+    if (draft.marked < 0)
+    {
+        PrintWaypointLine(player, "Mark a source waypoint first.");
+        return false;
+    }
+    if (action == WaypointDraftAction::Bridge)
+        return BridgeDraftWaypoints(player, index);
+    if (action == WaypointDraftAction::PreviewRoutes)
+        return PreviewDraftRoutes(player, index);
+    if (action != WaypointDraftAction::PreviewLink)
+        return EditDraftLink(player, index,
+            action == WaypointDraftAction::ConnectBoth || action == WaypointDraftAction::DisconnectBoth,
+            action == WaypointDraftAction::Disconnect || action == WaypointDraftAction::DisconnectBoth);
+
+    const int marked = draft.marked;
+    const Path& source = draft.paths[marked];
+    const Path& destination = draft.paths[index];
+    const auto* forward = std::find(source.index, source.index + Const_MaxPathIndex, index);
+    const auto* backward = std::find(destination.index, destination.index + Const_MaxPathIndex, marked);
+    const bool outgoing = forward != source.index + Const_MaxPathIndex;
+    const bool incoming = backward != destination.index + Const_MaxPathIndex;
+    const Vector from = source.origin;
+    const Vector to = destination.origin;
+    PrintWaypointLine(player, "Draft link #%d to #%d: %s (outgoing %s, incoming %s).", marked, index,
+        outgoing && incoming ? "two-way" : outgoing ? "outgoing only" : incoming ? "incoming only" : "no link",
+        outgoing ? DraftTraversalName(source.connectionFlags[forward - source.index]) : "none",
+        incoming ? DraftTraversalName(destination.connectionFlags[backward - destination.index]) : "none");
+    if (g_sendMessage && g_modelIndexArrow > 0)
+    {
+        if (outgoing)
+            engine->DrawLine(player, from, to, Color(80, 220, 255, 255), 6, 0, 0, 25, LINE_ARROW);
+        if (incoming)
+        {
+            const Vector lift(0.0f, 0.0f, 6.0f);
+            engine->DrawLine(player, to + lift, from + lift, Color(255, 208, 0, 255), 6, 0, 0, 25, LINE_ARROW);
+        }
+    }
+    return true;
+}
+
+void Waypoint::TeleportToWaypoint(edict_t* recipient, const char* indexText) const
+{
+    if (IsNullString(indexText))
+    {
+        PrintWaypointLine(recipient, "Usage: ebot wp teleport <index>");
+        return;
+    }
+
+    char* end = nullptr;
+    const long index = strtol(indexText, &end, 10);
+    const bool validIndex = end != indexText && *end == '\0' && index >= 0 && index < Const_MaxWaypoints;
+    TeleportToWaypoint(recipient, validIndex ? static_cast<int>(index) : -1);
+}
+
+const Path* Waypoint::GetActivePath(int index) const
+{
+    return m_paths == m_activePaths && IsValidWaypoint(index) ? m_activePaths[index] : nullptr;
+}
+
+void Waypoint::TeleportToWaypoint(edict_t* recipient, int index) const
+{
+    if (!IsValidPlayer(recipient) || (recipient->v.flags & FL_FAKECLIENT))
+    {
+        PrintWaypointLine(recipient, "Use ebot wp teleport <index> from an in-game admin console.");
+        return;
+    }
+
+    if (recipient->v.deadflag != DEAD_NO || !(recipient->v.health > 0.0f))
+    {
+        PrintWaypointLine(recipient, "You must be alive to teleport to a waypoint.");
+        return;
+    }
+
+    if (m_paths != m_activePaths)
+    {
+        PrintWaypointLine(recipient, "The active waypoint graph is busy. Try again.");
+        return;
+    }
+
+    const Path* path = GetActivePath(index);
+    if (path == nullptr)
+    {
+        PrintWaypointLine(recipient, "Invalid waypoint index. Use ebot wp search to find an active waypoint.");
+        return;
+    }
+
+    const Vector destination = path->origin;
+    const int hull = (recipient->v.flags & FL_DUCKING) ? head_hull : human_hull;
+    TraceResult trace{};
+    TraceHull(destination, destination, false, hull, recipient, &trace);
+    if (trace.fStartSolid || trace.fAllSolid || !(trace.flFraction >= 1.0f))
+    {
+        PrintWaypointLine(recipient, "Waypoint #%d is blocked for your current player hull.", index);
+        return;
+    }
+
+    recipient->v.velocity = nullvec;
+    recipient->v.basevelocity = nullvec;
+    recipient->v.clbasevelocity = nullvec;
+    recipient->v.groundentity = nullptr;
+    recipient->v.flags &= ~(FL_ONGROUND | FL_PARTIALGROUND | FL_BASEVELOCITY);
+    if (OwnsEditDraft(recipient) && m_editDraft->route.state == WaypointRouteState::Recording)
+        EndRouteSegment(m_editDraft->route);
+    g_engfuncs.pfnSetOrigin(recipient, destination);
+    PrintWaypointLine(recipient, "Teleported to waypoint #%d (%.1f, %.1f, %.1f).",
+        index, destination.x, destination.y, destination.z);
+}
+
+void Waypoint::ShowDirectionToWaypoint(edict_t* recipient, int index) const
+{
+    const Path* path = GetActivePath(index);
+    if (path == nullptr || !IsValidPlayer(recipient) || !g_sendMessage || g_modelIndexArrow <= 0)
+    {
+        PrintWaypointLine(recipient, "Waypoint direction is unavailable.");
+        return;
+    }
+
+    const Vector origin = GetEntityOrigin(recipient);
+    const Vector offset = path->origin - origin;
+    const float distance = offset.GetLength();
+    if (!std::isfinite(distance) || distance < 1.0f)
+    {
+        PrintWaypointLine(recipient, "No direction to show for waypoint #%d.", index);
+        return;
+    }
+
+    const Vector direction = offset / distance;
+    const Vector anchor = origin + Vector(0.0f, 0.0f, 16.0f);
+    engine->DrawLine(recipient, anchor + direction * cminf(8.0f, distance * 0.25f),
+        anchor + direction * cminf(96.0f, distance), Color(255, 208, 0, 255), 6, 0, 0, 20, LINE_ARROW);
+}
+
 void Waypoint::PrintStatus(edict_t* recipient) const
 {
     PrintWaypointLine(recipient, "Waypoint status for %s", GetMapName());
     PrintWaypointLine(recipient, "Active graph: %s, %d nodes", m_activeGraphSource, g_numWaypoints);
+    PrintWaypointLine(recipient, "Active map lasers tracked: %d", GetActiveMapLaserCount());
+    if (GetActivePluginLaserHazardCount() > 0)
+        PrintWaypointLine(recipient, "Active plugin laser hazards: %d", GetActivePluginLaserHazardCount());
     if (CanUseWaypointFreeNavigation())
         PrintWaypointLine(recipient, "Waypoint-free Zombie Mod: %s, peak local trace budget used: %d",
             g_numWaypoints <= 0 ? "active" : "available", GetLocalNavigationTracePeak());
     if (g_analyzewaypoints)
-        PrintWaypointLine(recipient, "Analyzer: %s (%d draft nodes)", m_analysisResult, m_analysisCount);
+        PrintWaypointLine(recipient, "Analyzer: %s (%d draft nodes)", m_analysisResult, m_analysisCount - m_analysisPruned);
     else
         PrintWaypointLine(recipient, "Analyzer: %s", m_analysisResult);
 
@@ -2025,13 +5276,247 @@ static constexpr struct
     {"counter", WAYPOINT_COUNTER}
 };
 
+bool Waypoint::IsDraftFlagEditable(int filter) const
+{
+    constexpr uint32 specialized = WAYPOINT_JUMP | WAYPOINT_DJUMP | WAYPOINT_LIFT |
+        WAYPOINT_LADDER | WAYPOINT_SPECIFICGRAVITY | WAYPOINT_HMCAMPMESH;
+    return filter >= 2 && filter < GetFlagFilterCount() && !(waypointFlags[filter - 2].bit & specialized);
+}
+
+Waypoint::DraftEdit Waypoint::MakeDraftUpdate(int index, const Path& path)
+{
+    DraftEdit edit{};
+    edit.kind = DraftEditKind::Update;
+    edit.index = index;
+    edit.beforeOrigin = edit.afterOrigin = path.origin;
+    edit.beforeFlags = edit.afterFlags = path.flags;
+    edit.beforeRadius = edit.afterRadius = path.radius;
+    return edit;
+}
+
+int Waypoint::GetEditableDraftFlag(const char* name) const
+{
+    for (int filter = 2; !IsNullString(name) && filter < GetFlagFilterCount(); ++filter)
+        if (IsDraftFlagEditable(filter) && cstricmp(name, GetFlagFilterName(filter)) == 0)
+            return filter;
+    return -1;
+}
+
+bool Waypoint::PrepareDraftFlagEdit(edict_t* player, int index, uint32 bit, bool enabled, DraftEdit& edit)
+{
+    edit = MakeDraftUpdate(index, m_editDraft->paths[index]);
+    if (((edit.beforeFlags & bit) != 0) == enabled)
+        return true;
+
+    if (enabled)
+        edit.afterFlags |= bit;
+    else
+        edit.afterFlags &= ~bit;
+    if (bit == WAYPOINT_SNIPER && enabled && !(edit.afterFlags & WAYPOINT_CAMP))
+    {
+        PrintWaypointLine(player, "Enable camp before setting sniper on #%d.", index);
+        return false;
+    }
+    if (bit == WAYPOINT_CAMP && !enabled)
+        edit.afterFlags &= ~WAYPOINT_SNIPER;
+    if (bit == WAYPOINT_CROUCH)
+    {
+        edit.afterOrigin.z += enabled ? -18.0f : 18.0f;
+        TraceResult trace{};
+        TraceHull(edit.afterOrigin, edit.afterOrigin, true, enabled ? head_hull : human_hull, player, &trace);
+        if (trace.fStartSolid || trace.fAllSolid || trace.flFraction != 1.0f)
+        {
+            PrintWaypointLine(player, "Waypoint #%d has insufficient clearance for that stance.", index);
+            return false;
+        }
+    }
+    if ((edit.afterFlags & (WAYPOINT_CROUCH | WAYPOINT_GOAL | WAYPOINT_CAMP | WAYPOINT_RESCUE)) || bit == WAYPOINT_CROUCH)
+        edit.afterRadius = 0;
+    return true;
+}
+
+bool Waypoint::EditSelectedDraftFlags(edict_t* player, const char* name, bool enabled)
+{
+    const int filter = GetEditableDraftFlag(name);
+    if (filter < 0)
+    {
+        PrintWaypointLine(player, "Choose an editable flag from the batch flag menu.");
+        return false;
+    }
+    const uint32 bit = waypointFlags[filter - 2].bit;
+    const EditDraft& draft = *m_editDraft;
+    DraftPlan plan{};
+    plan.count = draft.count;
+    for (int index = 0; index < draft.count; ++index)
+    {
+        if (!draft.selected[index])
+            continue;
+        DraftEdit edit{};
+        if (!PrepareDraftFlagEdit(player, index, bit, enabled, edit))
+            return false;
+        if (edit.beforeFlags != edit.afterFlags && !plan.edits.Push(edit))
+        {
+            PrintWaypointLine(player, "Could not stage the batch flag edit.");
+            return false;
+        }
+    }
+    if (plan.edits.IsEmpty())
+    {
+        PrintWaypointLine(player, "Select waypoints that need this flag change.");
+        return false;
+    }
+    if (!CommitDraftPlan(player, plan))
+        return false;
+    PrintWaypointLine(player, "%s %s on %d selected waypoints in one draft edit.",
+        enabled ? "Set" : "Cleared", name, plan.edits.GetElementNumber());
+    return true;
+}
+
+bool Waypoint::UpdateDraftWaypoint(edict_t* player, int index, WaypointDraftAction action, const char* argument)
+{
+    const Path& path = m_editDraft->paths[index];
+    DraftEdit edit{};
+    edit.index = index;
+    if (action == WaypointDraftAction::Delete)
+    {
+        edit.kind = DraftEditKind::Delete;
+        if (!RecordDraftEdit(player, edit))
+            return false;
+        ReplayDraftEdit(edit, true);
+        PrintWaypointLine(player, "Deleted draft waypoint #%d and its links.", index);
+        return true;
+    }
+
+    if (action == WaypointDraftAction::Move || action == WaypointDraftAction::Snap)
+    {
+        edit = MakeDraftUpdate(index, path);
+        if (path.flags & (WAYPOINT_LADDER | WAYPOINT_LIFT))
+        {
+            PrintWaypointLine(player, "Moving waypoint #%d requires ladder or lift editing.", index);
+            return false;
+        }
+        const bool crouched = (path.flags & WAYPOINT_CROUCH) != 0;
+        if (action == WaypointDraftAction::Snap)
+        {
+            const Vector offset(0.0f, 0.0f, crouched ? 18.0f : 36.0f);
+            Vector floor;
+            Path snapped = path;
+            if (!FindDraftFloor(path.origin - offset, 24.0f, 64.0f, player, floor))
+            {
+                PrintWaypointLine(player, "Waypoint #%d has no nearby walkable floor.", index);
+                return false;
+            }
+            snapped.origin = floor + offset;
+            if (!HasDraftRouteGround(snapped, player))
+            {
+                PrintWaypointLine(player, "Waypoint #%d has insufficient clearance at the floor.", index);
+                return false;
+            }
+            edit.afterOrigin = snapped.origin;
+        }
+        else if (!GetDraftPlacement(player, crouched, edit.afterOrigin))
+            return false;
+        if (edit.afterOrigin == edit.beforeOrigin)
+        {
+            PrintWaypointLine(player, "Waypoint #%d is already at this position.", index);
+            return false;
+        }
+        edit.afterRadius = 0;
+    }
+    else
+    {
+        const int filter = GetEditableDraftFlag(argument);
+        if (filter < 0)
+        {
+            PrintWaypointLine(player, "Choose an editable waypoint flag from the draft flag menu.");
+            return false;
+        }
+
+        const uint32 bit = waypointFlags[filter - 2].bit;
+        if (!PrepareDraftFlagEdit(player, index, bit, !(path.flags & bit), edit))
+            return false;
+    }
+
+    if (!OwnsEditDraft(player) || !RecordDraftEdit(player, edit))
+        return false;
+    ReplayDraftEdit(edit, true);
+    if (action == WaypointDraftAction::Move)
+        PrintWaypointLine(player, "Moved waypoint #%d in the draft.", index);
+    else if (action == WaypointDraftAction::Snap)
+        PrintWaypointLine(player, "Snapped waypoint #%d to the floor in the draft.", index);
+    else
+        PrintWaypointLine(player, "Toggled %s on waypoint #%d in the draft.", argument, index);
+    return true;
+}
+
+int Waypoint::GetFlagFilterCount() const
+{
+    return ARRAYSIZE_HLSDK(waypointFlags) + 2;
+}
+
+const char* Waypoint::GetFlagFilterName(int filter) const
+{
+    if (filter < 0 || filter >= GetFlagFilterCount())
+        return nullptr;
+    if (filter == 0)
+        return "all";
+    if (filter == 1)
+        return "unflagged";
+    return waypointFlags[filter - 2].name;
+}
+
+bool Waypoint::MatchesFlagFilter(uint32 flags, int filter) const
+{
+    if (filter < 0 || filter >= GetFlagFilterCount())
+        return false;
+    if (filter == 0)
+        return true;
+    if (filter == 1)
+        return flags == 0;
+    return (flags & waypointFlags[filter - 2].bit) != 0;
+}
+
+void Waypoint::FormatFlags(uint32 flags, char* names, size_t capacity) const
+{
+    if (capacity == 0)
+        return;
+    if (flags == 0)
+    {
+        snprintf(names, capacity, "unflagged");
+        return;
+    }
+
+    names[0] = '\0';
+    size_t used = 0;
+    uint32 remainingFlags = flags;
+    for (const auto& flag : waypointFlags)
+    {
+        if (!(flags & flag.bit))
+            continue;
+
+        const size_t available = capacity - used;
+        const int length = snprintf(names + used, available, "%s%s", used ? ", " : "", flag.name);
+        if (length > 0)
+            used += static_cast<size_t>(length) < available ? static_cast<size_t>(length) : available - 1;
+        remainingFlags &= ~flag.bit;
+    }
+    if (remainingFlags)
+        snprintf(names + used, capacity - used, "%sunknown 0x%08lx",
+            used ? ", " : "", static_cast<unsigned long>(remainingFlags));
+}
+
 void Waypoint::PrintFlagCounts(edict_t* recipient) const
 {
     int counts[ARRAYSIZE_HLSDK(waypointFlags)]{};
     int unflagged = 0;
+    int total = 0;
     for (int i = 0; i < g_numWaypoints; ++i)
     {
-        const uint32 flags = m_activePaths[i]->flags;
+        const Path* path = GetActivePath(i);
+        if (path == nullptr)
+            continue;
+        ++total;
+        const uint32 flags = path->flags;
         if (flags == 0)
             ++unflagged;
         for (size_t flag = 0; flag < ARRAYSIZE_HLSDK(waypointFlags); ++flag)
@@ -2041,7 +5526,7 @@ void Waypoint::PrintFlagCounts(edict_t* recipient) const
         }
     }
 
-    PrintWaypointLine(recipient, "Active graph: %d waypoints, %d unflagged", g_numWaypoints, unflagged);
+    PrintWaypointLine(recipient, "Active graph: %d waypoints, %d unflagged", total, unflagged);
     for (size_t flag = 0; flag < ARRAYSIZE_HLSDK(waypointFlags); ++flag)
         PrintWaypointLine(recipient, "%s: %d", waypointFlags[flag].name, counts[flag]);
 }
@@ -2054,23 +5539,14 @@ void Waypoint::PrintFlagSearch(edict_t* recipient, const char* flagName, const c
         return;
     }
 
-    uint32 mask = 0;
-    const char* matchedName = nullptr;
-    if (cstricmp(flagName, "unflagged") == 0)
-        matchedName = "unflagged";
-    else
+    int filter = 1;
+    for (; filter < GetFlagFilterCount(); ++filter)
     {
-        for (const auto& flag : waypointFlags)
-        {
-            if (cstricmp(flagName, flag.name) == 0)
-            {
-                mask = flag.bit;
-                matchedName = flag.name;
-                break;
-            }
-        }
+        if (cstricmp(flagName, GetFlagFilterName(filter)) == 0)
+            break;
     }
 
+    const char* matchedName = GetFlagFilterName(filter);
     if (matchedName == nullptr)
     {
         PrintWaypointLine(recipient, "Unknown waypoint flag. See ebot wp counts for flag names.");
@@ -2078,11 +5554,11 @@ void Waypoint::PrintFlagSearch(edict_t* recipient, const char* flagName, const c
     }
 
     constexpr int pageSize = 8;
-    const auto matchesFlag = [mask](uint32 flags) { return mask == 0 ? flags == 0 : (flags & mask) != 0; };
     int matches = 0;
     for (int i = 0; i < g_numWaypoints; ++i)
     {
-        if (matchesFlag(m_activePaths[i]->flags))
+        const Path* path = GetActivePath(i);
+        if (path != nullptr && MatchesFlagFilter(path->flags, filter))
             ++matches;
     }
 
@@ -2105,8 +5581,8 @@ void Waypoint::PrintFlagSearch(edict_t* recipient, const char* flagName, const c
     int shown = 0;
     for (int i = 0; i < g_numWaypoints && shown < pageSize; ++i)
     {
-        const Path& path = *m_activePaths[i];
-        if (!matchesFlag(path.flags))
+        const Path* path = GetActivePath(i);
+        if (path == nullptr || !MatchesFlagFilter(path->flags, filter))
             continue;
         if (skip > 0)
         {
@@ -2115,30 +5591,19 @@ void Waypoint::PrintFlagSearch(edict_t* recipient, const char* flagName, const c
         }
 
         char names[320]{};
-        size_t used = 0;
-        uint32 remainingFlags = path.flags;
-        for (const auto& flag : waypointFlags)
-        {
-            if (path.flags & flag.bit)
-            {
-                const size_t available = sizeof(names) - used;
-                const int length = snprintf(names + used, available, "%s%s", used ? ", " : "", flag.name);
-                if (length > 0)
-                    used += length < available ? length : available - 1;
-                remainingFlags &= ~flag.bit;
-            }
-        }
-        if (remainingFlags)
-            snprintf(names + used, sizeof(names) - used, "%sunknown 0x%08lx",
-                used ? ", " : "", static_cast<unsigned long>(remainingFlags));
-
+        FormatFlags(path->flags, names, sizeof(names));
         PrintWaypointLine(recipient, "#%d (%.1f, %.1f, %.1f)  %s",
-            i, path.origin.x, path.origin.y, path.origin.z, path.flags ? names : "unflagged");
+            i, path->origin.x, path->origin.y, path->origin.z, names);
         ++shown;
     }
 }
 
 bool Waypoint::Save(void)
+{
+    return SaveGraph(nullptr, g_numWaypoints);
+}
+
+bool Waypoint::SaveGraph(const Path* draftPaths, int count, edict_t* editor)
 {
     const String destination = WaypointFilePath("ewp");
     const String temporary = WaypointFilePath("ewp.tmp", true);
@@ -2149,8 +5614,9 @@ bool Waypoint::Save(void)
     }
 
     WaypointHeader header{};
+    edict_t* author = editor != nullptr ? editor : g_hostEntity;
     snprintf(header.author, sizeof(header.author), "%s",
-        FNullEnt(g_hostEntity) ? "E-Bot Waypoint Analyzer" : GetEntityName(g_hostEntity));
+        FNullEnt(author) ? "E-Bot Waypoint Analyzer" : GetEntityName(author));
 
     // remember the original waypoint author
     File rf(CheckSubfolderFile(), "rb");
@@ -2167,9 +5633,9 @@ bool Waypoint::Save(void)
 
     header.mapName[31] = 0;
     header.fileVersion = FV_WAYPOINT;
-    header.pointNumber = g_numWaypoints;
+    header.pointNumber = count;
 
-    if (g_numWaypoints <= 0)
+    if (count <= 0)
     {
         AddLogEntry(LOG_ERROR, "Cannot save an empty waypoint graph for '%s'", GetMapName());
         return false;
@@ -2177,10 +5643,10 @@ bool Waypoint::Save(void)
 
     File fp(temporary, "wb");
     bool written = fp.IsValid() && fp.Write(&header, sizeof(header), 1) == 1;
-    for (int i = 0; written && i < g_numWaypoints; ++i)
+    for (int i = 0; written && i < count; ++i)
     {
-        Path* path = GetPath(i);
-        written = path != nullptr && ValidateWaypoint(*path, i, g_numWaypoints) == nullptr &&
+        const Path* path = draftPaths != nullptr ? &draftPaths[i] : GetPath(i);
+        written = path != nullptr && ValidateWaypoint(*path, i, count) == nullptr &&
             fp.Write(path, sizeof(Path), 1) == 1;
     }
     written = written && fp.Flush();
@@ -2266,7 +5732,7 @@ void Waypoint::SaveOLD(void)
             }
             const Path& destination = *destinationPath;
             record.index[slot] = static_cast<int16>(index);
-            record.connectionFlags[slot] = source.connectionFlags[slot];
+            record.connectionFlags[slot] = source.connectionFlags[slot] & ~(PATHFLAG_DROP | PATHFLAG_LADDER);
             record.distances[slot] = static_cast<int32>((source.origin - destination.origin).GetLength());
 
             if (source.connectionFlags[slot] & PATHFLAG_JUMP)
@@ -2351,7 +5817,7 @@ bool Waypoint::IsNodeReachable(const Vector src, const Vector destination)
     float distance = (destination - src).GetLengthSquared();
 
     // is the destination not close enough?
-    if (distance > SquaredF(g_autoPathDistance))
+    if (!std::isfinite(distance) || !(distance <= SquaredF(g_autoPathDistance)))
         return false;
 
     TraceResult tr{};
@@ -2359,7 +5825,7 @@ bool Waypoint::IsNodeReachable(const Vector src, const Vector destination)
     // check if we go through a func_illusionary, in which case return false
     TraceHull(src, destination, NO_BOTH, HULL_HEAD, g_hostEntity, &tr);
 
-    if (!FNullEnt(tr.pHit) && cstrcmp("func_illusionary", STRING(tr.pHit->v.classname)) == 0)
+    if (tr.pHit != nullptr && !FNullEnt(tr.pHit) && cstrcmp("func_illusionary", STRING(tr.pHit->v.classname)) == 0)
         return false; // don't add pathnodes through func_illusionaries
 
     // check if this waypoint is "visible"...
@@ -2367,7 +5833,8 @@ bool Waypoint::IsNodeReachable(const Vector src, const Vector destination)
 
     // if waypoint is visible from current position (even behind head)...
     bool goBehind = false;
-    if (tr.flFraction >= 1.0f || (goBehind = IsBreakable(tr.pHit)) || (goBehind = (!FNullEnt(tr.pHit) && cstrncmp("func_door", STRING(tr.pHit->v.classname), 9) == 0)))
+    if (tr.flFraction >= 1.0f || (goBehind = tr.pHit != nullptr && !FNullEnt(tr.pHit) &&
+        (IsBreakable(tr.pHit) || cstrncmp("func_door", STRING(tr.pHit->v.classname), 9) == 0)))
     {
         // if it's a door check if nothing blocks behind
         if (goBehind == true)
@@ -2424,7 +5891,10 @@ bool Waypoint::IsNodeReachable(const Vector src, const Vector destination)
                 return false; // can't get there without jumping...
 
             lastHeight = height;
-            distance = (destination - check).GetLengthSquared(); // distance from goal
+            const float remaining = (destination - check).GetLengthSquared();
+            if (!(remaining < distance))
+                return false;
+            distance = remaining;
         }
 
         return true;
@@ -2441,7 +5911,7 @@ bool Waypoint::IsNodeReachableWithJump(const Vector src, const Vector destinatio
     float distance = (destination - src).GetLengthSquared();
 
     // is the destination not close enough?
-    if (distance > SquaredF(g_autoPathDistance))
+    if (!std::isfinite(distance) || !(distance <= SquaredF(g_autoPathDistance)))
         return false;
 
     TraceResult tr{};
@@ -2449,7 +5919,7 @@ bool Waypoint::IsNodeReachableWithJump(const Vector src, const Vector destinatio
     // check if we go through a func_illusionary, in which case return false
     TraceHull(src, destination, true, head_hull, g_hostEntity, &tr);
 
-    if (!FNullEnt(tr.pHit) && cstrcmp("func_illusionary", STRING(tr.pHit->v.classname)) == 0)
+    if (tr.pHit != nullptr && !FNullEnt(tr.pHit) && cstrcmp("func_illusionary", STRING(tr.pHit->v.classname)) == 0)
         return false; // don't add pathnodes through func_illusionaries
 
     // check if this waypoint is "visible"...
@@ -2457,7 +5927,8 @@ bool Waypoint::IsNodeReachableWithJump(const Vector src, const Vector destinatio
 
     // if waypoint is visible from current position (even behind head)...
     bool goBehind = false;
-    if (tr.flFraction >= 1.0f || (goBehind = IsBreakable(tr.pHit)) || (goBehind = (!FNullEnt(tr.pHit) && cstrncmp("func_door", STRING(tr.pHit->v.classname), 9) == 0)))
+    if (tr.flFraction >= 1.0f || (goBehind = tr.pHit != nullptr && !FNullEnt(tr.pHit) &&
+        (IsBreakable(tr.pHit) || cstrncmp("func_door", STRING(tr.pHit->v.classname), 9) == 0)))
     {
         // if it's a door check if nothing blocks behind
         if (goBehind == true)
@@ -2513,7 +5984,10 @@ bool Waypoint::IsNodeReachableWithJump(const Vector src, const Vector destinatio
                 return false; // can't get there without jumping...
 
             lastHeight = height;
-            distance = (destination - check).GetLengthSquared(); // distance from goal
+            const float remaining = (destination - check).GetLengthSquared();
+            if (!(remaining < distance))
+                return false;
+            distance = remaining;
         }
 
         return true;
@@ -2525,7 +5999,7 @@ bool Waypoint::IsNodeReachableWithJump(const Vector src, const Vector destinatio
 // this function returns path information for waypoint pointed by id
 const char* Waypoint::GetWaypointInfo(int id)
 {
-    Path* path = GetPath(id);
+    const Path* path = GetPath(id);
     if (path == nullptr)
         return "";
 
@@ -2537,12 +6011,7 @@ const char* Waypoint::GetWaypointInfo(int id)
     {
         // check if we got a valid connection
         if (path->index[i] != -1 && (path->connectionFlags[i] & PATHFLAG_JUMP))
-        {
             jumpPoint = true;
-
-            if (!(path->flags & WAYPOINT_JUMP))
-                path->flags |= WAYPOINT_JUMP;
-        }
     }
 
     static char messageBuffer[1024];
@@ -2617,18 +6086,27 @@ void Waypoint::Think(void)
 
         g_hostEntity->v.health = 255.0f;
 
-        if (g_hostEntity->v.button & IN_USE && (g_hostEntity->v.flags & FL_ONGROUND))
+        if (!(g_hostEntity->v.button & IN_USE))
         {
-            if (m_timeGetProTarGet == 0.0f)
-                m_timeGetProTarGet = engine->GetTime();
-            else if (m_timeGetProTarGet + 1.0 < engine->GetTime())
+            m_sgdMenuHoldStart = 0.0f;
+            m_sgdMenuHandled = false;
+        }
+        else if (!(g_hostEntity->v.flags & FL_ONGROUND))
+            m_sgdMenuHoldStart = 0.0f;
+        else if (!m_sgdMenuHandled)
+        {
+            const float now = engine->GetTime();
+            if (m_sgdMenuHoldStart == 0.0f)
+                m_sgdMenuHoldStart = now;
+            else if (m_sgdMenuHoldStart + 1.0f < now)
             {
-                DisplayMenuToClient(g_hostEntity, &g_menus[21]);
-                m_timeGetProTarGet = 0.0f;
+                const int index = ENTINDEX(g_hostEntity) - 1;
+                if (index >= 0 && index < engine->GetMaxClients() && g_clients[index].menu == nullptr)
+                    DisplayMenuToClient(g_hostEntity, &g_menus[21]);
+                m_sgdMenuHoldStart = 0.0f;
+                m_sgdMenuHandled = true;
             }
         }
-        else
-            m_timeGetProTarGet = 0.0f;
 
         if (g_sautoWaypoint)
         {
@@ -2727,7 +6205,7 @@ void Waypoint::Think(void)
                 m_fallPosition = GetEntityOrigin(g_hostEntity);
                 m_learnJumpWaypoint = true;
             }
-            else if (m_timeGetProTarGet != 0.0f)
+            else if (m_sgdMenuHoldStart != 0.0f)
                 m_learnJumpWaypoint = false;
             else
                 m_fallPoint = true;

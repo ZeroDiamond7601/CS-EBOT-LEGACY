@@ -77,7 +77,9 @@ enum BotTask
 	TASK_BLINDED,
 	TASK_SPRAYLOGO,
 	TASK_MOVETOTARGET,
-	TASK_GOINGFORCAMP
+	TASK_GOINGFORCAMP,
+	TASK_AMXX_OVERRIDE,
+	TASK_AMXX_USEBUTTON
 };
 
 // supported cs's
@@ -150,11 +152,29 @@ enum Team
 	TEAM_COUNT
 };
 
+enum WaypointHazardTeams
+{
+	HAZARD_TEAM_T = 1 << 0,
+	HAZARD_TEAM_CT = 1 << 1,
+	HAZARD_TEAM_BOTH = HAZARD_TEAM_T | HAZARD_TEAM_CT
+};
+
+enum class EntityBreakableRule
+{
+	Default, Never, EitherTeam, EnemyOnly, TerroristsOnly, CounterTerroristsOnly
+};
+
+enum class BotBehaviorProfile
+{
+	Default, Aggressive, Defensive, Support
+};
+
 // client flags
 enum ClientFlags
 {
 	CFLAG_USED = (1 << 0),
-	CFLAG_ALIVE = (1 << 1)
+	CFLAG_ALIVE = (1 << 1),
+	CFLAG_AMXX_IGNORED = (1 << 2)
 };
 
 // radio messages
@@ -432,6 +452,8 @@ enum PathFlag
 {
 	PATHFLAG_JUMP = (1 << 0), // must jump for this connection
 	PATHFLAG_DOUBLE = (1 << 1), // must use friend for this connection
+	PATHFLAG_DROP = (1 << 2),
+	PATHFLAG_LADDER = (1 << 3),
 };
 
 // defines waypoint connection types
@@ -521,6 +543,8 @@ private:
 
 public:
 	explicit PathNode(void) = default;
+	PathNode(const PathNode&) = delete;
+	PathNode& operator=(const PathNode&) = delete;
 	~PathNode(void)
 	{
 		free(m_path);
@@ -603,7 +627,7 @@ public:
 
 	void Init(const size_t length)
 	{
-		if (length <= m_capacity)
+		if (length <= m_capacity || length > SIZE_MAX / sizeof(*m_path))
 			return;
 		if (auto* path = static_cast<uint32_t*>(realloc(m_path, length * sizeof(uint32_t))))
 		{
@@ -629,6 +653,10 @@ struct TaskItem
 	int data; // additional data (waypoint index)
 	float time; // time task expires
 	bool resume; // if task can be continued if interrupted
+	bool scripted;
+	int overrideId;
+	bool defaultLook;
+	bool defaultChecks;
 };
 
 // botname structure definition
@@ -694,10 +722,129 @@ struct MenuText
 	char* menuText; // ptr to actual string
 };
 
+enum class WaypointMenuScreen : uint8_t
+{
+	Diagnostics,
+	Main,
+	Teleport,
+	Inspection,
+	Flags,
+	Results,
+	Details,
+	Draft,
+	DraftLinks,
+	DraftFlags,
+	DraftReview,
+	RouteRecorder,
+	WaypointFill,
+	WaypointOptimizer,
+	DraftTools,
+	DraftSetFlags,
+	DraftClearFlags,
+	DraftRoutes,
+	OptimizerPasses,
+	DraftArea,
+	OptimizerSelectedPasses
+};
+
+enum class WaypointDraftAction : uint8_t
+{
+	Start,
+	Place,
+	Undo,
+	Redo,
+	Preview,
+	Discard,
+	Mark,
+	Connect,
+	ConnectBoth,
+	PreviewLink,
+	Validate,
+	Apply,
+	Move,
+	Delete,
+	Disconnect,
+	DisconnectBoth,
+	ToggleFlag,
+	Select,
+	ClearSelection,
+	Snap,
+	SetSelectedFlag,
+	ClearSelectedFlag,
+	Bridge,
+	MarkRouteEnd,
+	PreviewRoutes,
+	MarkAreaCorner,
+	PreviewArea,
+	SelectArea,
+	SelectAreaFloor,
+	ResetArea
+};
+
+struct WaypointDraftStatus
+{
+	bool exists;
+	bool owned;
+	int placements;
+	bool canUndo;
+	bool canRedo;
+	int marked;
+	uint32 markedFlags;
+	int selected;
+	int routeEnd;
+	int areaMarks;
+};
+
+enum class WaypointRouteAction : uint8_t { Start, Pause, Resume, Finish, Preview, Accept, Discard, RetryTraversal };
+enum class WaypointRouteState : uint8_t { Idle, Recording, Paused, Ready };
+struct WaypointRouteStatus
+{
+	WaypointRouteState state;
+	int samples;
+	bool planned;
+	bool canResume;
+	bool canRetryTraversal;
+};
+
+enum class WaypointFillAction : uint8_t { Mark, Seed, Preview, Accept, Discard };
+struct WaypointFillStatus
+{
+	int marks;
+	bool building;
+	bool preview;
+	bool hasEdits;
+};
+
+enum class WaypointOptimizationAction : uint8_t { Preview, Show, Accept, Discard, Spacing, PreviewSelected };
+enum class WaypointOptimizationPass : uint8_t { Open, Corridor, Duplicates, Radius, Links, All };
+enum class WaypointOptimizationChangeKind : uint8_t { Remove, Radius, BlockedLink, MissingReverse };
+constexpr int WaypointOptimizationPageSize = 5;
+struct WaypointOptimizationStatus
+{
+	bool building;
+	bool preview;
+	int removals;
+	float maxDetour;
+	int changes;
+	bool hasEdits;
+	bool selectedOnly;
+};
+
+struct WaypointOptimizationChange
+{
+	int index;
+	int target;
+	float value;
+	WaypointOptimizationChangeKind kind;
+};
+
+constexpr int WaypointMenuPageSize = 7;
+
 // array of clients struct
 struct Clients
 {
 	MenuText* menu; // pointer to opened bot menu
+	int profileScope;
 	edict_t* ent; // pointer to actual edict
 	Vector origin; // position in the world
 	Vector soundPosition; // position sound was played
@@ -713,6 +860,17 @@ struct Clients
 
 	int index; // client index
 	int serial; // engine edict generation
+
+	MenuText waypointMenu{};
+	char waypointMenuText[512]{};
+	WaypointMenuScreen waypointMenuScreen{WaypointMenuScreen::Main};
+	WaypointMenuScreen waypointDetailsBack{WaypointMenuScreen::Inspection};
+	int waypointMenuPage{-1};
+	int waypointMenuFlag{};
+	int inspectedWaypoint{-1};
+	int waypointMenuResults[WaypointMenuPageSize]{};
+	uint32 waypointMenuRevision{};
+	bool keepWaypointMenuOpen{};
 };
 
 // bot creation tab
@@ -814,6 +972,8 @@ struct Path
 class Bot
 {
 	friend class BotControl;
+	friend struct BotSafetyChecks;
+	friend struct AmxxBotApi;
 
 private:
 	int m_edictSerial{};
@@ -822,6 +982,74 @@ private:
 	unsigned int m_states{}; // sensing bitstates
 	Array <TaskItem> m_tasks; // pointer to active tasks/schedules
 	TaskItem m_defaultTask{};
+
+	struct ScriptEntity
+	{
+		int index{};
+		int serial{};
+		edict_t* Resolve() const;
+		void Set(edict_t* entity);
+	};
+	struct MoveOrder
+	{
+		int id{};
+		const void* owner{};
+		ScriptEntity follow;
+		Vector target{};
+		float radius{}, deadline{}, nextPlan{};
+		int destination{-1};
+		int testFrom{-1}, testTo{-1};
+		bool testingLink{};
+	} m_order;
+	struct OrderResult { int id, result; };
+	Array<OrderResult> m_results;
+	void FinishOrder(int result);
+	bool NavigateOrder();
+	void UpdateOrder();
+	friend struct NavigationTools;
+	int m_blockingHazard{}, m_hazardAction{}, m_rejectReason{}, m_reloadEvent{};
+	Vector m_rejectedLanding{};
+	unsigned m_searches{}, m_deferred{}, m_visits{}, m_failures{};
+	int FallbackWaypoint(const Vector& threat, float limit);
+	struct ScriptControls
+	{
+		ScriptEntity enemy;
+		ScriptEntity entity;
+		ScriptEntity friendly;
+		Vector aim{};
+		Vector move{};
+		float aimUntil{};
+		float moveUntil{};
+		float fireDistance{};
+		bool firePending{};
+		bool lookAround{};
+		bool moveAway{};
+		bool checkStuck{};
+		bool pathPaused{};
+	} m_script;
+	struct ScriptEvents
+	{
+		bool wasAlive{};
+		bool spawnPending{};
+		bool wasStuck{};
+		bool ready{};
+		int breakable{}, hazard{}, action{};
+		int process{};
+	} m_scriptEvents;
+	int m_profileOverride{-1};
+	bool m_scriptProfile{};
+	ScriptEntity m_trackedEnemy{};
+	BotBehaviorProfile m_behaviorProfile{};
+	Personality m_originalPersonality{};
+	float m_originalAggression{};
+	float m_originalFear{};
+	void SetBehaviorProfile(BotBehaviorProfile profile);
+	void EmitAmxxEvents();
+	void UpdateScriptControls();
+	void ApplyScriptAim();
+	void ApplyScriptMovement(float& forward, float& strafe, int& buttons);
+	void UseScriptButton();
+	bool RunLocalScriptProcess();
 
 	float m_moveSpeed{}; // current speed forward/backward
 	float m_strafeSpeed{}; // current speed sideways
@@ -855,6 +1083,12 @@ private:
 	edict_t* m_pickupItem{}; // pointer to entity of item to use/pickup
 	edict_t* m_itemIgnore{}; // pointer to entity to ignore for pickup
 	edict_t* m_breakableEntity{}; // pointer to breakable entity
+	int m_breakableSerial{};
+	bool m_stockBreakable{};
+	bool CanAttackBreakable(edict_t* entity, bool stockBreakable = false) const;
+	bool AllowsEntityBreakableRule(edict_t* entity) const;
+	bool HasLiveBreakable() const;
+	void SetBreakableTarget(edict_t* entity, const Vector& aim, bool stockBreakable = false);
 
 	float m_timeDoorOpen{}; // time to next door open check
 	float m_lastChatTime{}; // time bot last chatted
@@ -889,6 +1123,7 @@ private:
 		float nextExplore{};
 		float nextProgressCheck{};
 		float backtrackUntil{};
+		float stuckSince{};
 		Vector lastSeen{};
 		Vector moveDirection{};
 		Vector exploreDirection{};
@@ -903,8 +1138,14 @@ private:
 	void PrepareLocalMovement(void);
 	void ScanLocalOpponents(float now);
 	bool IsLocalOpponent(edict_t* entity);
-	bool CanStepLocally(const Vector& direction, float distance);
+	bool CanStepLocally(const Vector& direction, float distance, edict_t** blocker = nullptr, bool* laserBlocked = nullptr, bool* damageOnly = nullptr);
+	bool CanStepFrom(const Vector& origin, const Vector& direction, float distance,
+		edict_t** blocker = nullptr, bool* laserBlocked = nullptr, bool* damageOnly = nullptr);
+	bool IsSupportStepCrowded(const Vector& direction, float distance) const;
 	void SetLocalAction(LocalAction action, const char* reason);
+	void AvoidMapLasers(float& forward, float& strafe, int& buttons);
+	int LaserTeamMask() const;
+	float m_nextMapLaserRepath{};
 	uint8_t m_visibility{}; // visibility flags
 
 	int m_cachedWaypointIndex{}; // for zombies
@@ -915,6 +1156,44 @@ private:
 	int m_loosedBombWptIndex{}; // nearest to loosed bomb waypoint
 
 	unsigned short m_currentTravelFlags{}; // connection flags like jumping
+	struct RouteFailure
+	{
+		int from{-1}, to{-1};
+		float until{};
+		int strikes{};
+	};
+	struct NavigationSafety
+	{
+		RouteFailure edges[16]{};
+		RouteFailure unreachable{};
+		int next{};
+		int jumpFrom{-1}, jumpTo{-1};
+		float takeoff{}, brakeUntil{};
+		bool airborne{};
+		float nextAirCheck{};
+		Vector airTarget{};
+		bool divert{};
+		Vector escape{}, hurtSpot{}, crossingOrigin{};
+		float crossingCheck{};
+		bool crossingStalled{};
+		float nextEscape{}, hurtUntil{};
+		float nextDodge{};
+		Vector dodge{};
+		float dodgeUntil{};
+	} m_safety;
+	bool EscapeDanger(float& forward, float& strafe, int& buttons);
+	void AvoidDanger(float& forward, float& strafe, int& buttons);
+	void SteerToLedge(float& forward, float& strafe);
+	float JumpHorizon(const Vector& target, bool crouched) const;
+	void RememberFailure(int from, int to);
+	Vector PredictedOffset(const Vector& velocity, float seconds, float limit) const;
+	float ProfileDistance(float distance) const;
+	float ThreatScore(const Vector& target, float distance) const;
+	bool HasLandingSupport(const Vector& center, bool crouched, int* reason = nullptr) const;
+	bool FailedLink(int from, int to) const;
+	void RejectLink(int from, int to, bool missed);
+	void CheckJumpRecovery();
+	void GuardRetreat(float& forward, float& strafe, int& buttons);
 	bool m_jumpFinished{}; // has bot finished jumping
 	float m_navTimeset{}; // time waypoint chosen by Bot
 
@@ -942,6 +1221,7 @@ private:
 
 	bool m_isStuck{}; // bot is stuck
 	bool m_isReloading{}; // bot is reloading a gun
+	int m_emergencyWeapon{};
 	int m_reloadState{}; // current reload state
 	int m_voicePitch{}; // bot voice pitch
 	bool m_isZombieBot{}; // checks bot if zombie
@@ -1008,6 +1288,9 @@ private:
 	void CheckMessageQueue(void);
 	void CheckRadioCommands(void);
 	void CheckReload(void);
+	bool SwitchToLoadedGun(int mask);
+	bool ReloadThreat() const;
+	bool ClosingDuringReload(const Vector& offset) const;
 	void CheckBurstMode(float distanceSquared);
 
 	int CheckMaxClip(int weaponId, int* weaponIndex);
@@ -1098,14 +1381,32 @@ private:
 	void CommandTeam(void);
 	void CombatFight(void);
 	bool IsWeaponBadInDistance(int weaponIndex, float distance);
+	struct FireState
+	{
+		const char* reason{"idle"};
+		const char* mode{"-"};
+		float alignment{}, required{};
+		float burstStart{}, lastAttack{}, settleUntil{}, reloadStarted{};
+		int settlingWeapon{};
+		struct Feed
+		{
+			int refills{}, before{}, reserve{};
+			float spentAt{}, confirmedUntil{};
+		} feed[Const_MaxWeapons]{};
+	} m_fire;
+	bool UnlimitedClip(int id) const;
+	bool LoadedGun(int id) const;
+	bool AimReady(Vector& target);
+	void TryFire(bool requested);
+	float AutomaticDelay(float distanceSquared);
 	bool DoFirePause(float distanceSquared);
 	bool LookupEnemy(void);
-	void FireWeapon(void);
+	void FireWeapon(float targetDistance = -1.0f);
 	void FocusEnemy(void);
 
 	bool KnifeAttack(float attackDistance = 0.0f);
 
-	void SelectBestWeapon(void);
+	void SelectBestWeapon(bool force = false);
 	void SelectPistol(void);
 	void SelectKnife(void);
 	bool IsFriendInLineOfFire(float distance);
@@ -1133,6 +1434,8 @@ private:
 	void CalculatePing(void);
 
 public:
+	void ConfigureProfile(int value);
+	void RefreshProfile();
 	entvars_t* pev{};
 
 	int m_wantedTeam{}; // player team bot wants select
@@ -1264,8 +1567,6 @@ public:
 	int m_ammoInClip[Const_MaxWeapons]{}; // ammo in clip for each weapons
 	int m_ammo[MAX_AMMO_SLOTS]{}; // total ammo amounts
 
-	edict_t* m_allEnemy[checkEnemyNum]{};
-	float m_allEnemyDistance[checkEnemyNum]{};
 
 	edict_t* m_checkEnemy[checkEnemyNum]{};
 	float m_checkEnemyDistance[checkEnemyNum]{};
@@ -1274,6 +1575,7 @@ public:
 	~Bot(void);
 
 	int GetAmmo(void);
+	void UpdateWeapon(int id, int clip, bool active);
 	inline int GetAmmoInClip(void) { return m_ammoInClip[m_currentWeapon]; }
 
 	inline edict_t* GetEntity(void) { return pev != nullptr ? ENT(pev) : nullptr; };
@@ -1288,6 +1590,7 @@ public:
 	void Think(void);
 	void FacePosition(void);
 	void NewRound(void);
+	void MarkAmxxSpawn() { m_scriptEvents.spawnPending = true; }
 	void EquipInBuyzone(int buyCount);
 	void PushMessageQueue(int message);
 	void PrepareChatMessage(char* text);
@@ -1451,15 +1754,207 @@ class Waypoint : public Singleton <Waypoint>
 
 private:
 	Path* m_activePaths[Const_MaxWaypoints]{};
+	uint32 m_activeGraphRevision{};
 	Path* m_analysisPaths[Const_MaxWaypoints]{};
 	Path** m_paths{m_activePaths};
 	int m_analysisCount{};
 	int m_analysisNode{};
 	int m_analysisDirection{};
+	int m_analysisSeedCount{};
+	int m_analysisOptimizeNode{-1};
+	int m_analysisPruned{};
+	bool m_analysisKeep[Const_MaxWaypoints]{};
 	bool m_analysisLegacy{};
+	bool m_analysisAdaptiveSpacing{};
+	bool m_analysisWideProbe[4]{};
 	Vector m_analysisLastWaypoint;
 	const char* m_analysisResult{"not run"};
 	const char* m_activeGraphSource{"none"};
+
+	struct DraftLink
+	{
+		int source;
+		int slot;
+		int16 before;
+		int16 after;
+		uint16 beforeFlags;
+		uint16 afterFlags;
+	};
+	enum class DraftEditKind : uint8_t { Place, Links, Update, Delete };
+	struct DraftEdit
+	{
+		DraftEditKind kind;
+		DraftLink links[2 * Const_MaxPathIndex];
+		int linkCount;
+		int index;
+		Vector beforeOrigin;
+		Vector afterOrigin;
+		uint32 beforeFlags;
+		uint32 afterFlags;
+		uint8_t beforeRadius;
+		uint8_t afterRadius;
+		int batchSize;
+	};
+	enum class TraversalKind : uint8_t { Walk, Jump, Ladder, Drop };
+	struct RouteSample
+	{
+		Vector origin;
+		uint32 flags;
+		bool startsSegment;
+		int traversal{-1};
+	};
+	struct RecordedTraversal
+	{
+		static constexpr int PointLimit = 48;
+		Vector points[PointLimit];
+		int count{};
+		int takeoff{};
+		float startedAt{};
+		float observedAt{};
+		float health{};
+		TraversalKind kind{TraversalKind::Walk};
+		Vector lastPosition;
+	};
+	struct RouteLeg { int from; int to; int traversal; };
+	struct DraftPlan
+	{
+		std::unique_ptr<Path[]> paths;
+		Array<DraftEdit> edits;
+		int count{};
+		int addedLinks{};
+	};
+	struct RoutePlan : DraftPlan
+	{
+		Array<RouteLeg> legs;
+		int jumpLegs;
+		int ladderLegs;
+		int dropLegs;
+	};
+	struct RouteRecording
+	{
+		static constexpr int SampleLimit = 512;
+		RouteSample samples[SampleLimit]{};
+		RouteSample last{};
+		int count{};
+		float observedAt{};
+		bool observing{};
+		bool jumpPressed{};
+		RecordedTraversal pending{};
+		Array<RecordedTraversal> traversals;
+		WaypointRouteState state{WaypointRouteState::Idle};
+		std::unique_ptr<RoutePlan> plan;
+	};
+	struct FillCell
+	{
+		Path sample;
+		float floor;
+		int anchor{-1};
+	};
+	struct FillPlan : DraftPlan
+	{
+		static constexpr int AxisLimit = 33;
+		static constexpr int CellLimit = AxisLimit * AxisLimit;
+		FillCell cells[CellLimit];
+		int queue[CellLimit];
+		int visited{};
+		int cursor{};
+		Vector seed;
+		Vector minimum;
+		Vector maximum;
+		int firstX;
+		int firstY;
+		int width;
+		int height;
+		bool building{true};
+		bool capacityLimited{};
+	};
+	struct FillSelection
+	{
+		Vector corners[2];
+		int count{};
+		std::unique_ptr<FillPlan> plan;
+	};
+	struct OptimizationPlan : DraftPlan
+	{
+		std::unique_ptr<bool[]> selection;
+		bool keep[Const_MaxWaypoints]{};
+		bool protectedLinks[Const_MaxWaypoints]{};
+		bool remove[Const_MaxWaypoints]{};
+		Array<WaypointOptimizationChange> changes;
+	WaypointOptimizationPass pass;
+	WaypointOptimizationPass stage;
+		int removals{};
+		int cursor{};
+		float maxDetour{};
+		bool building{true};
+	};
+	struct EditDraft
+	{
+		Path paths[Const_MaxWaypoints];
+		bool deleted[Const_MaxWaypoints]{};
+		bool selected[Const_MaxWaypoints]{};
+		int ownerIndex;
+		int ownerSerial;
+		int baseCount;
+		int count;
+		int historyCursor;
+		int marked;
+		int routeEnd{-1};
+		Vector areaCorners[2];
+		int areaMarks{};
+		Array<DraftEdit> history;
+		RouteRecording route;
+		FillSelection fill;
+		std::unique_ptr<OptimizationPlan> optimization;
+	};
+	std::unique_ptr<EditDraft> m_editDraft;
+
+	bool OwnsEditDraft(edict_t* player) const;
+	bool StartEditDraft(edict_t* player);
+	bool GetDraftPlacement(edict_t* player, bool crouched, Vector& origin) const;
+	bool PlaceDraftWaypoint(edict_t* player);
+	int SelectDraftWaypoint(edict_t* player, const char* argument) const;
+	bool MarkDraftAreaCorner(edict_t* player);
+	bool UseDraftArea(edict_t* player, bool floorOnly, bool select);
+	bool EditDraftLink(edict_t* player, int target, bool bothWays, bool disconnect);
+	bool UpdateDraftWaypoint(edict_t* player, int index, WaypointDraftAction action, const char* argument);
+	bool PrepareDraftFlagEdit(edict_t* player, int index, uint32 bit, bool enabled, DraftEdit& edit);
+	bool EditSelectedDraftFlags(edict_t* player, const char* name, bool enabled);
+	bool BridgeDraftWaypoints(edict_t* player, int target);
+	bool PreviewDraftRoutes(edict_t* player, int target);
+	static DraftEdit MakeDraftUpdate(int index, const Path& path);
+	int GetEditableDraftFlag(const char* name) const;
+	bool RecordDraftEdit(edict_t* player, const DraftEdit& edit);
+	void ReplayDraftHistory(bool redo);
+	void ReplayDraftEdit(const DraftEdit& edit, bool redo);
+	static int FindDraftLinkSlot(const Path& path, const bool* deleted);
+	static bool GetRouteSample(edict_t* player, RouteSample& sample);
+	static void AddRouteSample(RouteRecording& route, const RouteSample& sample);
+	static void EndRouteSegment(RouteRecording& route);
+	static bool CaptureTraversalFrame(RecordedTraversal& pending, edict_t* player, float now, bool landed);
+	static bool CompleteRecordedTraversal(RouteRecording& route, RouteSample& landing, edict_t* player);
+	bool RetryRecordedTraversal(edict_t* player);
+	std::unique_ptr<RoutePlan> BuildRoutePlan(edict_t* player);
+	bool ShowRoutePlan(edict_t* player);
+	bool AcceptRoutePlan(edict_t* player);
+	bool CommitDraftPlan(edict_t* player, DraftPlan& plan);
+	static bool GetDraftAimFloor(edict_t* player, Vector& floor);
+	static bool SampleFillFloor(edict_t* player, const Vector& floor, Path& path);
+	static bool PrepareDraftWalkPair(edict_t* player, const Path* paths, const bool* deleted, int from, int to, DraftEdit& edit);
+	static bool StageDraftLinks(DraftPlan& plan, const DraftEdit& edit);
+	int StageFillCell(edict_t* player, FillPlan& plan, const Path& sample, int parent, float reuse);
+	bool StartFillPreview(edict_t* player, const Vector& seed);
+	bool ShowFillPreview(edict_t* player);
+	bool StartOptimizationPreview(edict_t* player, const char* pass, bool selectedOnly);
+	bool StageOptimizationRemoval(edict_t* player, OptimizationPlan& plan, int index, bool duplicates);
+	bool StageOptimizationRadius(edict_t* player, OptimizationPlan& plan, int index);
+	bool InspectOptimizationLinks(edict_t* player, OptimizationPlan& plan, int index);
+	bool ShowOptimizationPreview(edict_t* player, const char* page);
+	bool ValidateEditDraft(edict_t* player);
+	bool ValidateDraftOriginalRoutes(edict_t* player) const;
+	bool ApplyEditDraft(edict_t* player);
+	bool SaveGraph(const Path* draftPaths, int count, edict_t* editor = nullptr);
+	void InstallGraph(std::unique_ptr<Path>* nodes, int count, const char* source);
 
 	struct LoadStatus
 	{
@@ -1481,13 +1976,18 @@ private:
 	void SetAnalysisWorkspace(bool active);
 	void CancelAnalysis(void);
 	void RefreshNavigation(void);
+	void OptimizeAnalysis(void);
+	bool PruneOpenWaypoint(int index);
+	bool CompactAnalysisGraph();
+	void PublishAnalysis(void);
 
 	bool m_isOnLadder;
 	bool m_endJumpPoint;
 	bool m_learnJumpWaypoint;
 	float m_timeJumpStarted;
 
-	float m_timeGetProTarGet;
+	float m_sgdMenuHoldStart{};
+	bool m_sgdMenuHandled{};
 	float m_timeCampWaypoint;
 	bool m_ladderPoint;
 	bool m_fallPoint;
@@ -1533,9 +2033,36 @@ public:
 	void Analyze(void);
 	bool StartAnalysis(bool seed);
 	void FinishAnalysis(void);
+	WaypointDraftStatus GetDraftStatus(edict_t* player) const;
+	bool PerformDraftAction(edict_t* player, WaypointDraftAction action, const char* target = nullptr);
+	void CancelEditDraft(edict_t* owner = nullptr);
+	WaypointRouteStatus GetRouteStatus(edict_t* player) const;
+	edict_t* GetRouteRecorderPlayer() const;
+	void SampleWaypointRoute(edict_t* player, bool authorized);
+	bool PerformRouteAction(edict_t* player, WaypointRouteAction action);
+	WaypointFillStatus GetFillStatus(edict_t* player) const;
+	edict_t* GetFillPlayer() const;
+	bool AdvanceFill(edict_t* player, bool authorized);
+	bool PerformFillAction(edict_t* player, WaypointFillAction action);
+	WaypointOptimizationStatus GetOptimizationStatus(edict_t* player) const;
+	static const char* GetOptimizationPassName(WaypointOptimizationPass pass);
+	bool GetOptimizationChange(edict_t* player, int row, WaypointOptimizationChange& change) const;
+	edict_t* GetOptimizationPlayer() const;
+	bool AdvanceOptimization(edict_t* player, bool authorized);
+	bool PerformOptimizationAction(edict_t* player, WaypointOptimizationAction action, const char* page = nullptr);
 	void PrintStatus(edict_t* recipient) const;
 	void PrintFlagCounts(edict_t* recipient) const;
 	void PrintFlagSearch(edict_t* recipient, const char* flagName, const char* pageText) const;
+	int GetFlagFilterCount() const;
+	bool IsDraftFlagEditable(int filter) const;
+	const char* GetFlagFilterName(int filter) const;
+	bool MatchesFlagFilter(uint32 flags, int filter) const;
+	void FormatFlags(uint32 flags, char* names, size_t capacity) const;
+	void ShowDirectionToWaypoint(edict_t* recipient, int index) const;
+	void TeleportToWaypoint(edict_t* recipient, const char* indexText) const;
+	void TeleportToWaypoint(edict_t* recipient, int index) const;
+	const Path* GetActivePath(int index) const;
+	uint32 GetActiveGraphRevision() const { return m_activeGraphRevision; }
 	void AnalyzeDeleteUselessWaypoints(void);
 	void InitTypes();
 	void AddPath(int addIndex, int pathIndex, int type = 0);
@@ -1583,6 +2110,7 @@ public:
 	void CreateBasic(void);
 
 	float GetPathDistance(const int srcIndex, const int destIndex);
+	float GetGraphPathDistance(int source, int destination);
 
 	Path* GetPath(const int id);
 	const char* GetWaypointInfo(int id);
@@ -1617,6 +2145,47 @@ extern void SetGameMode(int gamemode);
 extern bool IsZombieMode(void);
 extern bool CanUseWaypointFreeNavigation(void);
 extern void BeginLocalNavigationUpdate(bool resetPeak = false);
+extern void ResetMapLasers();
+extern void ClearPluginLaserHazards();
+extern void ResetBridgeNavigation();
+extern bool BridgeOwnerGone(const void* owner);
+extern void PrunePluginRules();
+extern void PrunePluginLasers();
+extern bool HasAvoidZones();
+extern void UpdateBridgeNavigation();
+extern bool ZoneBlocks(const Vector& from, const Vector& to, int teams);
+extern bool PlatformExpiring(edict_t* entity, float horizon = 1.0f);
+extern void ResetDangerScan();
+extern void UpdateDangerScan();
+extern float DamageTriggerCost(const Path& from, const Path& to);
+extern bool DangerousGround(const Vector& from, const Vector& to, bool crouched);
+extern ConVar ebot_prediction;
+extern ConVar ebot_smart_ammo;
+extern ConVar ebot_unlimited_clip;
+extern ConVar ebot_jump_safety;
+extern ConVar ebot_failure_memory;
+extern void ResetNavigationTools();
+extern void UpdateNavigationTools();
+extern void RecordNavigation(int node, int from, bool failed);
+extern void NavigationCommand(edict_t* player, const char* action);
+extern bool TakePathSearch();
+extern void BeginPathFrame();
+extern void EndPathFrame();
+extern bool SetPluginLaserHazard(edict_t* emitter, const Vector& start, const Vector& end, int teams, bool updateOnly, const void* owner = nullptr);
+extern bool RemovePluginLaserHazard(edict_t* emitter);
+extern int GetActivePluginLaserHazardCount();
+extern int GetActiveBotTeamMask(int team);
+extern bool SetEntityBreakableRule(edict_t* entity, EntityBreakableRule rule, const void* owner = nullptr);
+extern EntityBreakableRule GetEntityBreakableRule(edict_t* entity);
+extern void ClearEntityBreakableRules();
+extern void SetAmxxBotRunning(bool running);
+extern bool IsAmxxUserIgnored(edict_t* entity);
+extern bool HasEBotAdminAccess(edict_t* entity);
+extern void UpdateMapLasers();
+extern int GetActiveMapLaserCount();
+extern bool MapLaserBlocksMovement(const Vector& from, const Vector& to, bool crouched, bool allowExit = false,
+	int teamMask = HAZARD_TEAM_BOTH, int* emitter = nullptr);
+extern float MapLaserWaypointCost(const Path& from, const Path& to, int teamMask = HAZARD_TEAM_BOTH);
 extern int GetLocalNavigationTracePeak(void);
 extern bool IsDeathmatchMode(void);
 extern bool IsValidWaypoint(int index);

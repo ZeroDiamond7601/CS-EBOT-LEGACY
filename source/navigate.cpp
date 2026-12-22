@@ -23,6 +23,7 @@
 //
 
 #include <core.h>
+#include <algorithm>
 
 ConVar ebot_aimbot("ebot_aimbot", "0");
 ConVar ebot_zombies_as_path_cost("ebot_zombie_count_as_path_cost", "1");
@@ -31,6 +32,8 @@ ConVar ebot_aim_type("ebot_aim_type", "1");
 ConVar ebot_use_old_jump_method("ebot_use_old_jump_method", "0");
 ConVar ebot_has_semiclip("ebot_has_semiclip", "0");
 ConVar ebot_breakable_health_limit("ebot_breakable_health_limit", "3000.0");
+ConVar ebot_breakable_classnames("ebot_breakable_classnames", "");
+ConVar ebot_breakable_enemy_only_classnames("ebot_breakable_enemy_only_classnames", "");
 ConVar ebot_path_smoothing("ebot_path_smoothing", "0");
 ConVar ebot_stuck_detect_height("ebot_stuck_detect_height", "54.0");
 
@@ -280,9 +283,245 @@ bool Bot::GoalIsValid(void)
 	return goal == m_navNode.Last();
 }
 
+float Bot::JumpHorizon(const Vector& target, bool crouched) const
+{
+	if (!ebot_jump_safety.GetBool())
+		return 1.0f;
+	const float gravity = cmaxf(1.0f, engine->GetGravity() * (pev->gravity > 0 ? pev->gravity : 1.0f));
+	const float dz = target.z - (crouched ? 18 : 36) - pev->origin.z + ((pev->flags & FL_DUCKING) ? 18 : 36);
+	const float vertical = (pev->flags & (FL_ONGROUND | FL_PARTIALGROUND)) ? 268.0f : pev->velocity.z;
+	const float descent = (vertical + csqrtf(cmaxf(0.0f, vertical * vertical - 2 * gravity * dz))) / gravity;
+	const float travel = (target - pev->origin).GetLength2D() / cmaxf(1.0f, cmaxf(pev->maxspeed, pev->velocity.GetLength2D()));
+	return cclampf(cmaxf(travel, descent) + 0.15f, 0.15f, 4.0f);
+}
+
+bool Bot::HasLandingSupport(const Vector& center, bool crouched, int* reason) const
+{
+	TraceResult ground{};
+	// Hull origins sit at the player's center. Limit the trace to one step below it.
+	TraceHull(center + Vector(0, 0, 2), center - Vector(0, 0, 18), true,
+		crouched ? head_hull : human_hull, pev->pContainingEntity, &ground);
+	if (!ground.fStartSolid && !ground.fAllSolid && ground.flFraction < 1.0f &&
+		ground.vecPlaneNormal.z >= 0.7f)
+	{
+		const float horizon = JumpHorizon(center, crouched);
+		bool supported = !PlatformExpiring(ground.pHit, horizon);
+		if (ebot_jump_safety.GetBool() && ground.pHit != nullptr && !FNullEnt(ground.pHit) && ground.pHit->v.movetype == MOVETYPE_PUSH &&
+			ground.pHit->v.velocity.GetLengthSquared() > 1)
+		{
+			const auto& platform = ground.pHit->v;
+			const Vector relative = center - platform.velocity * (horizon - 0.15f);
+			supported = supported && relative.x >= platform.absmin.x && relative.x <= platform.absmax.x &&
+				relative.y >= platform.absmin.y && relative.y <= platform.absmax.y &&
+				cabsf(platform.velocity.z * (horizon - 0.15f)) <= 18;
+		}
+		if (supported)
+			return true;
+	}
+	if (reason)
+	{
+		TraceResult below{};
+		TraceHull(center, center - Vector(0, 0, 256), true, crouched ? head_hull : human_hull,
+			pev->pContainingEntity, &below);
+		*reason = ground.flFraction >= 1.0f && below.flFraction < 1.0f ? 2 : 1;
+	}
+	return false;
+}
+
+bool Bot::FailedLink(int from, int to) const
+{
+	for (const auto& edge : m_safety.edges)
+		if (edge.from == from && edge.to == to && edge.until > engine->GetTime())
+			return true;
+	return false;
+}
+
+void Bot::RememberFailure(int from, int to)
+{
+	if (!IsValidWaypoint(from) || !IsValidWaypoint(to) || from == to)
+		return;
+	const float now = engine->GetTime();
+	RouteFailure* entry = nullptr;
+	for (auto& edge : m_safety.edges)
+		if (edge.from == from && edge.to == to)
+		{
+			if (edge.until > now)
+				return;
+			entry = &edge;
+			break;
+		}
+	if (!entry)
+	{
+		entry = &m_safety.edges[m_safety.next];
+		m_safety.next = (m_safety.next + 1) % ARRAYSIZE_HLSDK(m_safety.edges);
+		*entry = RouteFailure{};
+	}
+	entry->from = from;
+	entry->to = to;
+	entry->strikes = ebot_failure_memory.GetBool() && now < entry->until + 60 ?
+		cmin(entry->strikes + 1, 4) : 1;
+	entry->until = now + static_cast<float>(4 << (entry->strikes - 1));
+	RecordNavigation(to, from, true);
+	++m_failures;
+}
+
+void Bot::RejectLink(int from, int to, bool missed)
+{
+	const float now = engine->GetTime();
+	if (IsValidWaypoint(to))
+		m_rejectedLanding = g_waypoint->GetPath(to)->origin;
+	RememberFailure(from, to);
+	m_safety.jumpTo = -1;
+	m_safety.brakeUntil = now + 0.2f;
+	m_currentTravelFlags = 0;
+	m_jumpFinished = false;
+	m_jumpTime = 0.0f;
+	m_moveSpeed = m_strafeSpeed = 0.0f;
+	m_moveToGoal = m_checkTerrain = false;
+	pev->button &= ~IN_JUMP;
+	DeleteSearchNodes();
+
+	int anchor = from;
+	if (missed)
+	{
+		// Reattach to the actual floor, even when a higher node is closer in 3D.
+		anchor = -1;
+		float best = SquaredF(384.0f);
+		const float feet = pev->origin.z - ((pev->flags & FL_DUCKING) ? 18.0f : 36.0f);
+		for (int i = 0; i < g_numWaypoints; ++i)
+		{
+			const auto* node = g_waypoint->GetPath(i);
+			if (!node || i == to || (node->flags & (m_isZombieBot ? WAYPOINT_HUMANONLY : WAYPOINT_ZOMBIEONLY)))
+				continue;
+			const float floor = node->origin.z - ((node->flags & WAYPOINT_CROUCH) ? 18.0f : 36.0f);
+			const float distance = (node->origin - pev->origin).GetLengthSquared();
+			if (distance >= best || cabsf(floor - feet) > 24.0f ||
+				!g_waypoint->IsNodeReachable(pev->origin, node->origin))
+				continue;
+			best = distance;
+			anchor = i;
+		}
+	}
+	m_currentWaypointIndex = -1;
+	m_cachedWaypointIndex = anchor;
+	ChangeWptIndex(anchor);
+	m_navTimeset = now;
+	m_waypointOrigin = m_destOrigin = IsValidWaypoint(anchor) ? m_waypoint.origin : pev->origin;
+}
+
+void Bot::CheckJumpRecovery()
+{
+	const int to = m_safety.jumpTo;
+	if (!m_isAlive || m_localNavigation.active || !IsValidWaypoint(to) || IsInWater() || IsOnLadder())
+	{
+		m_safety.jumpTo = -1;
+		return;
+	}
+	if (!IsOnFloor())
+	{
+		m_safety.airborne = true;
+		if (ebot_jump_safety.GetBool() && engine->GetTime() >= m_safety.nextAirCheck)
+		{
+			m_safety.nextAirCheck = engine->GetTime() + 0.12f;
+			m_safety.divert = false;
+			const auto* landing = g_waypoint->GetPath(to);
+			if (!(landing->flags & (WAYPOINT_LADDER | WAYPOINT_LIFT)) &&
+				!HasLandingSupport(landing->origin, (landing->flags & WAYPOINT_CROUCH) != 0))
+			{
+				float best = SquaredF(256.0f);
+				// Only consider the takeoff node and neighbors of the planned landing.
+				for (int i = -1; i < Const_MaxPathIndex; ++i)
+				{
+					const int index = i < 0 ? m_safety.jumpFrom : landing->index[i];
+					if (!IsValidWaypoint(index) || index == to)
+						continue;
+					const auto* ledge = g_waypoint->GetPath(index);
+					const Vector delta = ledge->origin - pev->origin;
+					const float range = delta.GetLengthSquared2D();
+					const bool low = (ledge->flags & WAYPOINT_CROUCH) != 0;
+					if (range >= best || delta.z < -112 || delta.z > 32 ||
+						(ledge->flags & (m_isZombieBot ? WAYPOINT_HUMANONLY : WAYPOINT_ZOMBIEONLY)) ||
+						ZoneBlocks(pev->origin, ledge->origin, LaserTeamMask()) ||
+						MapLaserBlocksMovement(GetBottomOrigin(GetEntity()), ledge->origin - Vector(0,0,low ? 18 : 36), low, true, LaserTeamMask()))
+						continue;
+					const float g = cmaxf(1, engine->GetGravity() * (pev->gravity > 0 ? pev->gravity : 1));
+					const float dz = delta.z + ((pev->flags & FL_DUCKING) ? 18 : 36) - (low ? 18 : 36);
+					const float disc = SquaredF(pev->velocity.z) - 2 * g * dz;
+					if (disc < 0)
+						continue;
+					const float time = (pev->velocity.z + csqrtf(disc)) / g;
+					if (time <= 0 || (delta - pev->velocity * time).GetLengthSquared2D() >
+						SquaredF(24 + pev->maxspeed * time * 0.6f) || !HasLandingSupport(ledge->origin, low) ||
+						DangerousGround(ledge->origin, ledge->origin, low))
+						continue;
+					TraceResult clear{};
+					TraceHull(pev->origin, ledge->origin, true, low ? head_hull : human_hull, GetEntity(), &clear);
+					if (clear.fStartSolid || clear.fAllSolid || clear.flFraction < 1)
+						continue;
+					best = range;
+					m_safety.divert = true;
+					m_safety.airTarget = ledge->origin;
+				}
+			}
+		}
+		return;
+	}
+	if (!m_safety.airborne && engine->GetTime() < m_safety.takeoff + 0.4f)
+		return;
+	m_safety.jumpTo = -1;
+	const auto* node = g_waypoint->GetPath(to);
+	const float feet = pev->origin.z - ((pev->flags & FL_DUCKING) ? 18.0f : 36.0f);
+	const float target = node->origin.z - ((node->flags & WAYPOINT_CROUCH) ? 18.0f : 36.0f);
+	if (feet < target - 24.0f || (pev->origin - node->origin).GetLengthSquared2D() >
+		SquaredF(cmaxf(64.0f, static_cast<float>(node->radius))))
+		RejectLink(m_safety.jumpFrom, to, true);
+}
+
+void Bot::SteerToLedge(float& forward, float& strafe)
+{
+	if (!m_safety.divert || m_safety.jumpTo < 0 || !m_isAlive || IsOnFloor() ||
+		!ebot_jump_safety.GetBool() || m_script.moveUntil > engine->GetTime())
+		return;
+	const Vector delta = m_safety.airTarget - pev->origin - pev->velocity * 0.12f;
+	if (delta.GetLengthSquared2D() < 4)
+		return;
+	MakeVectors(Vector(0, m_moveAngles.y, 0));
+	const Vector steer = delta.Normalize2D() * pev->maxspeed;
+	forward = steer | g_pGlobals->v_forward;
+	strafe = steer | g_pGlobals->v_right;
+}
+
+void Bot::GuardRetreat(float& forward, float& strafe, int& buttons)
+{
+	if (!m_isAlive || m_localNavigation.active || !IsOnFloor() || IsInWater() || IsOnLadder())
+		return;
+	if (m_safety.brakeUntil <= engine->GetTime())
+	{
+		if (forward >= 0.0f || (m_currentTravelFlags & (PATHFLAG_JUMP | PATHFLAG_DROP)) ||
+			(FNullEnt(m_enemy) && !m_isReloading))
+			return;
+		MakeVectors(Vector(0, m_moveAngles.y, 0));
+		const Vector wish = g_pGlobals->v_forward * forward + g_pGlobals->v_right * strafe;
+		const Vector step = wish.Normalize2D() * cclampf(wish.GetLength2D() * 0.23f, 24.0f, 80.0f);
+		const bool ducking = (pev->flags & FL_DUCKING) != 0;
+		if (HasLandingSupport(pev->origin + step * 0.5f, ducking) && HasLandingSupport(pev->origin + step, ducking) &&
+			(!m_navNode.IsEmpty() || !DangerousGround(pev->origin, pev->origin + step, ducking)))
+			return;
+	}
+	forward = strafe = 0.0f;
+	buttons &= ~(IN_JUMP | IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT);
+}
+
 // this function is a main path navigation
 bool Bot::DoWaypointNav(void)
 {
+	if (m_script.pathPaused)
+	{
+		m_moveToGoal = m_checkTerrain = false;
+		m_moveSpeed = m_strafeSpeed = 0.0f;
+		m_navTimeset = engine->GetTime();
+		return false;
+	}
 	// check if we need to find a waypoint...
 	if (!IsValidWaypoint(m_currentWaypointIndex))
 		GetValidWaypoint();
@@ -302,8 +541,20 @@ bool Bot::DoWaypointNav(void)
 		}
 	}
 
+	if (!m_jumpFinished && (m_currentTravelFlags & PATHFLAG_JUMP) && IsOnFloor() &&
+		!(m_waypointFlags & (WAYPOINT_LADDER | WAYPOINT_LIFT)) &&
+		!HasLandingSupport(m_destOrigin, (m_waypointFlags & WAYPOINT_CROUCH) != 0, &m_rejectReason))
+	{
+		RejectLink(m_prevWptIndex, m_currentWaypointIndex, false);
+		return false;
+	}
+
 	// this waypoint has additional travel flags - care about them
-	if (!m_jumpFinished && m_currentTravelFlags & PATHFLAG_JUMP && !m_isSlowThink)
+	if (!m_jumpFinished && m_currentTravelFlags & PATHFLAG_JUMP && !m_isSlowThink &&
+		(IsOnFloor() || IsOnLadder() || IsInWater()) &&
+		!MapLaserBlocksMovement(pev->origin + Vector(0.0f, 0.0f, (pev->flags & FL_DUCKING) ? VEC_DUCK_HULL_MIN.z : VEC_HULL_MIN.z),
+			m_destOrigin + Vector(0.0f, 0.0f, (m_waypointFlags & WAYPOINT_CROUCH) ? VEC_DUCK_HULL_MIN.z : VEC_HULL_MIN.z),
+			false, true, LaserTeamMask()))
 	{
 		// cheating for jump, bots cannot do some hard jumps and double jumps too
 		// who cares about double jump for bots? :)
@@ -335,7 +586,11 @@ bool Bot::DoWaypointNav(void)
 					waypointOrigin = walkableOrigin2;
 
 				const float heightDifference = waypointOrigin.z - myOrigin.z;
+				if (pev->maxspeed <= 0.0f)
+					return;
 				const float timeToReachWaypoint = csqrtf(SquaredF(waypointOrigin.x - myOrigin.x) + SquaredF(waypointOrigin.y - myOrigin.y) + SquaredF(waypointOrigin.z - myOrigin.z)) / pev->maxspeed;
+				if (timeToReachWaypoint <= 0.0f)
+					return;
 				pev->velocity.x = (waypointOrigin.x - myOrigin.x) / timeToReachWaypoint;
 				pev->velocity.y = (waypointOrigin.y - myOrigin.y) / timeToReachWaypoint;
 				pev->velocity.z = (heightDifference * pev->gravity * SquaredF(timeToReachWaypoint)) / timeToReachWaypoint;
@@ -346,6 +601,11 @@ bool Bot::DoWaypointNav(void)
 		pev->button |= (IN_DUCK | IN_JUMP);
 		jump();
 
+		m_safety.jumpFrom = m_prevWptIndex;
+		m_safety.jumpTo = m_currentWaypointIndex;
+		m_safety.takeoff = engine->GetTime();
+		m_safety.airborne = m_safety.divert = false;
+		m_safety.nextAirCheck = 0;
 		m_jumpFinished = true;
 		m_checkTerrain = false;
 	}
@@ -388,7 +648,14 @@ bool Bot::DoWaypointNav(void)
 	float desiredDistance;
 
 	// initialize the radius for a special waypoint type, where the wpt is considered to be reached
-	if (m_currentTravelFlags & PATHFLAG_JUMP)
+	const bool dropping = (m_currentTravelFlags & PATHFLAG_DROP) != 0;
+	if (dropping)
+	{
+		if (!IsOnFloor() || cabsf(pev->origin.z - m_destOrigin.z) > 24.0f)
+			return false;
+		desiredDistance = SquaredF(16.0f);
+	}
+	else if (m_currentTravelFlags & PATHFLAG_JUMP)
 		desiredDistance = SquaredF(4.0f);
 	else if (m_waypointFlags & WAYPOINT_LIFT)
 		desiredDistance = SquaredF(48.0f);
@@ -401,7 +668,7 @@ bool Bot::DoWaypointNav(void)
 
 	if (m_jumpTime + 0.5f > engine->GetTime() && !IsOnFloor() && !IsOnLadder() && !IsInWater())
 		waypointDistance = 9999999999.0f;
-	else
+	else if (!dropping)
 		desiredDistance += cmax(inter, 68.0f - static_cast<float>(m_waypoint.radius)) / inter;
 
 	if (waypointDistance < desiredDistance || waypointDistance2 < desiredDistance)
@@ -917,6 +1184,104 @@ inline const float HF_Euclidean2D(const int start, const int goal)
 }
 
 // this function finds a path from srcIndex to destIndex
+int Bot::FallbackWaypoint(const Vector& threat, float limit)
+{
+	const int start = g_waypoint->FindNearestInCircle(pev->origin, 512.0f);
+	if (!IsValidWaypoint(start))
+		return -1;
+	std::unique_ptr<float[]> distance(new(std::nothrow) float[g_numWaypoints]);
+	if (!distance)
+		return -1;
+	std::fill(distance.get(), distance.get() + g_numWaypoints, FLT_MAX);
+	distance[start] = 0;
+	PriorityQueue queue;
+	if (!queue.Insert(start, 0))
+		return -1;
+	float score = (threat - pev->origin).GetLength();
+	int best = -1;
+	while (!queue.IsEmpty())
+	{
+		const int index = queue.Remove();
+		const auto* node = g_waypoint->GetPath(index);
+		int exits = 0;
+		for (int next : node->index)
+		{
+			if (!IsValidWaypoint(next) || FailedLink(index, next))
+				continue;
+			const auto* target = g_waypoint->GetPath(next);
+			if ((target->flags & (m_isZombieBot ? WAYPOINT_HUMANONLY : WAYPOINT_ZOMBIEONLY)) ||
+				ZoneBlocks(node->origin, target->origin, LaserTeamMask()))
+				continue;
+			++exits;
+			const float cost = distance[index] + (target->origin - node->origin).GetLength();
+			if (cost <= limit && cost < distance[next])
+			{
+				distance[next] = cost;
+				if (!queue.Insert(next, cost))
+					return -1;
+			}
+		}
+		const float candidate = (node->origin - threat).GetLength() - distance[index] * 0.2f;
+		if (exits && candidate > score && !IsWaypointOccupied(index))
+		{
+			score = candidate;
+			best = index;
+		}
+	}
+	return best;
+}
+
+float Waypoint::GetGraphPathDistance(int source, int destination)
+{
+	if (!IsValidWaypoint(source) || !IsValidWaypoint(destination))
+		return -1.0f;
+	struct CachedDistance { uint32 revision; int source, destination; float distance; bool valid; };
+	static CachedDistance cache[128]{};
+	auto& entry = cache[(source * 31 + destination) % 128];
+	if (m_paths == m_activePaths && entry.valid && entry.revision == m_activeGraphRevision &&
+		entry.source == source && entry.destination == destination)
+		return entry.distance;
+	const int count = g_numWaypoints;
+	std::unique_ptr<float[]> distance(new(std::nothrow) float[count]);
+	std::unique_ptr<bool[]> visited(new(std::nothrow) bool[count]{});
+	if (!distance || !visited)
+		return -1.0f;
+	for (int index = 0; index < count; ++index)
+		distance[index] = FLT_MAX;
+	distance[source] = 0.0f;
+
+	PriorityQueue queue;
+	if (!queue.Insert(source, 0.0f))
+		return -1.0f;
+	while (!queue.IsEmpty())
+	{
+		const int index = queue.Remove();
+		if (index == destination)
+		{
+			if (m_paths == m_activePaths)
+				entry = {m_activeGraphRevision, source, destination, distance[index], true};
+			return distance[index];
+		}
+		if (visited[index])
+			continue;
+		visited[index] = true;
+		const Path* current = GetPath(index);
+		for (int next : current->index)
+		{
+			if (!IsValidWaypoint(next) || visited[next])
+				continue;
+			const float cost = distance[index] + (GetPath(next)->origin - current->origin).GetLength();
+			if (cost < distance[next])
+			{
+				distance[next] = cost;
+				if (!queue.Insert(next, cost))
+					return -1.0f;
+			}
+		}
+	}
+	return -1.0f;
+}
+
 void Bot::FindPath(int srcIndex, int destIndex)
 {
 	if (g_pathTimer > engine->GetTime() && !m_navNode.IsEmpty())
@@ -951,7 +1316,12 @@ void Bot::FindPath(int srcIndex, int destIndex)
 
 		destIndex = g_waypoint->m_otherPoints.GetRandomElement();
 	}
+	if (g_waypoint->GetPath(srcIndex) == nullptr || g_waypoint->GetPath(destIndex) == nullptr)
+		return;
 
+	if (m_safety.unreachable.from == srcIndex && m_safety.unreachable.to == destIndex &&
+		m_safety.unreachable.until > engine->GetTime())
+		return;
 	if (srcIndex == destIndex)
 	{
 		DeleteSearchNodes();
@@ -959,6 +1329,7 @@ void Bot::FindPath(int srcIndex, int destIndex)
 		return;
 	}
 
+	const int laserTeamMask = LaserTeamMask();
 	const float (*gcalc) (const int, const int, const int, const float, const bool) = nullptr;
 	const float (*hcalc) (const int, const int) = nullptr;
 	bool useSeed = true;
@@ -1037,8 +1408,17 @@ void Bot::FindPath(int srcIndex, int destIndex)
 		return;
 
 	int i;
-	AStar_t waypoints[Const_MaxWaypoints];
-	for (i = 0; i < g_numWaypoints; i++)
+	const int waypointCount = g_numWaypoints;
+	if (!TakePathSearch())
+	{
+		++m_deferred;
+		return;
+	}
+	++m_searches;
+	std::unique_ptr<AStar_t[]> waypoints(new(std::nothrow) AStar_t[waypointCount]);
+	if (!waypoints)
+		return;
+	for (i = 0; i < waypointCount; i++)
 	{
 		waypoints[i].g = 0;
 		waypoints[i].f = 0;
@@ -1071,17 +1451,26 @@ void Bot::FindPath(int srcIndex, int destIndex)
 			// set the chosen goal value
 			m_chosenGoalIndex = destIndex;
 
-			do
+			int hops = 0;
+			while (currentIndex >= 0 && currentIndex < waypointCount && hops++ < waypointCount)
 			{
 				if (!m_navNode.Add(currentIndex))
 				{
 					DeleteSearchNodes();
 					return;
 				}
+				if (currentIndex == srcIndex)
+					break;
 				currentIndex = waypoints[currentIndex].parent;
-			} while (IsValidWaypoint(currentIndex));
+			}
+			if (currentIndex != srcIndex)
+			{
+				DeleteSearchNodes();
+				return;
+			}
 
 			m_navNode.Reverse();
+			m_currentTravelFlags = 0;
 			ChangeWptIndex(m_navNode.First());
 			SetWaypointOrigin();
 			m_destOrigin = m_waypointOrigin;
@@ -1103,7 +1492,8 @@ void Bot::FindPath(int srcIndex, int destIndex)
 		for (i = 0; i < Const_MaxPathIndex; i++)
 		{
 			const int self = g_waypoint->GetPath(currentIndex)->index[i];
-			if (!IsValidWaypoint(self))
+			if (!IsValidWaypoint(self) || FailedLink(currentIndex, self) ||
+				ZoneBlocks(g_waypoint->GetPath(currentIndex)->origin, g_waypoint->GetPath(self)->origin, laserTeamMask))
 				continue;
 
 			const int32 flags = g_waypoint->GetPath(self)->flags;
@@ -1122,7 +1512,11 @@ void Bot::FindPath(int srcIndex, int destIndex)
 			}
 
 			// calculate the F value as F = G + H
-			const float g = currWaypoint->g + gcalc(currentIndex, self, m_team, pev->gravity, m_isZombieBot);
+			const float crowdCost = m_behaviorProfile == BotBehaviorProfile::Support && self != destIndex &&
+				IsWaypointOccupied(self) ? 384.0f : 0.0f;
+			const float g = currWaypoint->g + gcalc(currentIndex, self, m_team, pev->gravity, m_isZombieBot) +
+				MapLaserWaypointCost(*g_waypoint->GetPath(currentIndex), *g_waypoint->GetPath(self), laserTeamMask) +
+				DamageTriggerCost(*g_waypoint->GetPath(currentIndex), *g_waypoint->GetPath(self)) + crowdCost;
 			const float h = hcalc(self, destIndex);
 			const float f = g + h;
 
@@ -1140,13 +1534,17 @@ void Bot::FindPath(int srcIndex, int destIndex)
 		}
 	}
 
-	// roam around poorly :(
+	m_safety.unreachable.from = srcIndex;
+	m_safety.unreachable.to = destIndex;
+	m_safety.unreachable.until = engine->GetTime() + 1.0f;
+	// Try a reachable alternative.
 	Array <int> PossiblePath;
 	for (i = 0; i < g_numWaypoints; i++)
 	{
-		if (waypoints[i].state == State::Closed)
+		if (i != srcIndex && waypoints[i].state == State::Closed)
 			PossiblePath.Push(i);
 	}
+	waypoints.reset();
 	
 	if (!PossiblePath.IsEmpty())
 	{
@@ -1154,11 +1552,13 @@ void Bot::FindPath(int srcIndex, int destIndex)
 		return;
 	}
 
-	FindShortestPath(srcIndex, destIndex);
+	DeleteSearchNodes();
+	m_safety.brakeUntil = engine->GetTime() + 0.2f;
 }
 
 void Bot::FindShortestPath(int srcIndex, int destIndex)
 {
+	const int laserTeamMask = LaserTeamMask();
 	// if we're stuck, find nearest waypoint
 	if (!IsValidWaypoint(srcIndex))
 	{
@@ -1175,9 +1575,12 @@ void Bot::FindShortestPath(int srcIndex, int destIndex)
 		}
 	}
 
-	if (srcIndex < 0 || srcIndex >= Const_MaxWaypoints || !IsValidWaypoint(destIndex))
+	if (g_waypoint->GetPath(srcIndex) == nullptr || g_waypoint->GetPath(destIndex) == nullptr)
 		return;
 
+	if (m_safety.unreachable.from == srcIndex && m_safety.unreachable.to == destIndex &&
+		m_safety.unreachable.until > engine->GetTime())
+		return;
 	if (srcIndex == destIndex)
 	{
 		DeleteSearchNodes();
@@ -1185,11 +1588,21 @@ void Bot::FindShortestPath(int srcIndex, int destIndex)
 		return;
 	}
 
-	AStar_t waypoints[Const_MaxWaypoints];
+	const int waypointCount = g_numWaypoints;
+	if (!TakePathSearch())
+	{
+		++m_deferred;
+		return;
+	}
+	++m_searches;
+	std::unique_ptr<AStar_t[]> waypoints(new(std::nothrow) AStar_t[waypointCount]);
+	if (!waypoints)
+		return;
 	int i;
-	for (i = 0; i < g_numWaypoints; i++)
+	for (i = 0; i < waypointCount; i++)
 	{
 		waypoints[i].f = 0;
+		waypoints[i].g = 0;
 		waypoints[i].parent = -1;
 		waypoints[i].state = State::New;
 	}
@@ -1218,17 +1631,26 @@ void Bot::FindShortestPath(int srcIndex, int destIndex)
 			// set the chosen goal value
 			m_chosenGoalIndex = destIndex;
 
-			do
+			int hops = 0;
+			while (currentIndex >= 0 && currentIndex < waypointCount && hops++ < waypointCount)
 			{
 				if (!m_navNode.Add(currentIndex))
 				{
 					DeleteSearchNodes();
 					return;
 				}
+				if (currentIndex == srcIndex)
+					break;
 				currentIndex = waypoints[currentIndex].parent;
-			} while (IsValidWaypoint(currentIndex));
+			}
+			if (currentIndex != srcIndex)
+			{
+				DeleteSearchNodes();
+				return;
+			}
 
 			m_navNode.Reverse();
+			m_currentTravelFlags = 0;
 			ChangeWptIndex(m_navNode.First());
 			SetWaypointOrigin();
 			m_destOrigin = m_waypointOrigin;
@@ -1250,7 +1672,8 @@ void Bot::FindShortestPath(int srcIndex, int destIndex)
 		for (i = 0; i < Const_MaxPathIndex; i++)
 		{
 			const int self = g_waypoint->GetPath(currentIndex)->index[i];
-			if (!IsValidWaypoint(self))
+			if (!IsValidWaypoint(self) || FailedLink(currentIndex, self) ||
+				ZoneBlocks(g_waypoint->GetPath(currentIndex)->origin, g_waypoint->GetPath(self)->origin, laserTeamMask))
 				continue;
 
 			const int32 flags = g_waypoint->GetPath(self)->flags;
@@ -1268,19 +1691,28 @@ void Bot::FindShortestPath(int srcIndex, int destIndex)
 					continue;
 			}
 
-			const float f = HF_Chebyshev2D(self, destIndex);
+			const float crowdCost = m_behaviorProfile == BotBehaviorProfile::Support && self != destIndex &&
+				IsWaypointOccupied(self) ? 384.0f : 0.0f;
+			const float cost = currWaypoint->g + HF_Chebyshev2D(currentIndex, self) +
+				MapLaserWaypointCost(*g_waypoint->GetPath(currentIndex), *g_waypoint->GetPath(self), laserTeamMask) +
+				DamageTriggerCost(*g_waypoint->GetPath(currentIndex), *g_waypoint->GetPath(self)) + crowdCost;
+			const float f = HF_Chebyshev2D(self, destIndex) + cost;
 			const auto childWaypoint = &waypoints[self];
 			if (childWaypoint->state == State::New || childWaypoint->f > f)
 			{
 				// put the current child into open list
 				childWaypoint->parent = currentIndex;
 				childWaypoint->state = State::Open;
+				childWaypoint->g = cost;
 				childWaypoint->f = f;
 				if (!openList.Insert(self, childWaypoint->f))
 					return;
 			}
 		}
 	}
+	m_safety.unreachable.from = srcIndex;
+	m_safety.unreachable.to = destIndex;
+	m_safety.unreachable.until = engine->GetTime() + 1.0f;
 }
 
 void Bot::DeleteSearchNodes(void)
@@ -1288,9 +1720,169 @@ void Bot::DeleteSearchNodes(void)
 	m_navNode.Clear();
 }
 
+namespace
+{
+struct EntityBreakableEntry
+{
+	int index;
+	int serial;
+	EntityBreakableRule rule;
+	const void* owner;
+};
+
+Array<EntityBreakableEntry> entityBreakableRules;
+
+bool BreakableClassListed(const char* entry, const char* classname)
+{
+	if (*entry == '\0' || *classname == '\0')
+		return false;
+	const size_t classnameLength = cstrlen(classname);
+	constexpr char separators[] = " ,\t\r\n";
+	while (*entry != '\0')
+	{
+		entry += strspn(entry, separators);
+		const size_t length = strcspn(entry, separators);
+		if (length == classnameLength && cstrncmp(entry, classname, length) == 0)
+			return true;
+		entry += length;
+	}
+	return false;
+}
+
+bool HasEnemyOnlyBreakableRule(const edict_t* entity)
+{
+	return BreakableClassListed(ebot_breakable_enemy_only_classnames.GetString(), STRING(entity->v.classname));
+}
+
+int GetBreakableTeam(edict_t* entity)
+{
+	edict_t* owner = entity->v.owner;
+	if (IsValidPlayer(owner) && !(owner->v.flags & FL_KILLME))
+		return GetTeam(owner);
+
+	// GoldSrc's Counter-Strike team numbers are 1 for T and 2 for CT.
+	if (entity->v.team == 1)
+		return TEAM_TERRORIST;
+	if (entity->v.team == 2)
+		return TEAM_COUNTER;
+	return TEAM_COUNT;
+}
+
+bool BreakableRuleAllowsTeam(EntityBreakableRule rule, edict_t* entity, int botTeam)
+{
+	switch (rule)
+	{
+	case EntityBreakableRule::Default:
+	case EntityBreakableRule::EitherTeam:
+		return true;
+	case EntityBreakableRule::Never:
+		return false;
+	case EntityBreakableRule::TerroristsOnly:
+		return GetActiveBotTeamMask(botTeam) == HAZARD_TEAM_T;
+	case EntityBreakableRule::CounterTerroristsOnly:
+		return GetActiveBotTeamMask(botTeam) == HAZARD_TEAM_CT;
+	case EntityBreakableRule::EnemyOnly:
+	{
+		const int botMask = GetActiveBotTeamMask(botTeam);
+		if (botMask == 0)
+			return false;
+		const int ownerMask = GetActiveBotTeamMask(GetBreakableTeam(entity));
+		return ownerMask != 0 && ownerMask != botMask;
+	}
+	}
+	return false;
+}
+}
+
+void PrunePluginRules()
+{
+	for (int i = entityBreakableRules.GetElementNumber() - 1; i >= 0; --i)
+		if (BridgeOwnerGone(entityBreakableRules[i].owner))
+			entityBreakableRules.RemoveAt(i);
+}
+
+bool SetEntityBreakableRule(edict_t* entity, EntityBreakableRule rule, const void* owner)
+{
+	if (entity == nullptr || FNullEnt(entity) || entity->free || (entity->v.flags & FL_KILLME) ||
+		IsValidPlayer(entity) || rule < EntityBreakableRule::Default || rule > EntityBreakableRule::CounterTerroristsOnly)
+		return false;
+	const int index = ENTINDEX(entity);
+	for (int slot = 0; slot < entityBreakableRules.GetElementNumber(); ++slot)
+	{
+		EntityBreakableEntry& entry = entityBreakableRules[slot];
+		if (entry.index != index)
+			continue;
+		if (rule == EntityBreakableRule::Default)
+			return entityBreakableRules.RemoveAt(slot);
+		entry = EntityBreakableEntry{index, entity->serialnumber, rule, owner};
+		return true;
+	}
+	return rule == EntityBreakableRule::Default || entityBreakableRules.Push(EntityBreakableEntry{index, entity->serialnumber, rule, owner});
+}
+
+EntityBreakableRule GetEntityBreakableRule(edict_t* entity)
+{
+	if (entityBreakableRules.IsEmpty() || entity == nullptr || FNullEnt(entity) || entity->free || (entity->v.flags & FL_KILLME))
+		return EntityBreakableRule::Default;
+	const int index = ENTINDEX(entity);
+	for (int slot = 0; slot < entityBreakableRules.GetElementNumber(); ++slot)
+	{
+		const EntityBreakableEntry& entry = entityBreakableRules[slot];
+		if (entry.index == index && entry.serial == entity->serialnumber)
+			return entry.rule;
+	}
+	return EntityBreakableRule::Default;
+}
+
+void ClearEntityBreakableRules()
+{
+	entityBreakableRules.RemoveAll();
+}
+
+bool Bot::AllowsEntityBreakableRule(edict_t* entity) const
+{
+	return BreakableRuleAllowsTeam(GetEntityBreakableRule(entity), entity, m_team);
+}
+
+bool Bot::CanAttackBreakable(edict_t* entity, bool stockBreakable) const
+{
+	if (entity == nullptr || entity->free || FNullEnt(entity) || (entity->v.flags & FL_KILLME) ||
+		entity->v.takedamage == DAMAGE_NO || !(entity->v.health > 0.0f))
+		return false;
+
+	const float healthLimit = ebot_breakable_health_limit.GetFloat();
+	if (stockBreakable ? !(entity->v.health < healthLimit) : !(entity->v.health <= healthLimit))
+		return false;
+	if (!stockBreakable &&
+		((entity->v.flags & (FL_CLIENT | FL_FAKECLIENT)) ||
+			(entity->v.solid != SOLID_BBOX && entity->v.solid != SOLID_SLIDEBOX && entity->v.solid != SOLID_BSP)))
+		return false;
+
+	const EntityBreakableRule rule = GetEntityBreakableRule(entity);
+	if (rule != EntityBreakableRule::Default)
+		return BreakableRuleAllowsTeam(rule, entity, m_team);
+	if (HasEnemyOnlyBreakableRule(entity))
+		return BreakableRuleAllowsTeam(EntityBreakableRule::EnemyOnly, entity, m_team);
+	return stockBreakable || BreakableClassListed(ebot_breakable_classnames.GetString(), STRING(entity->v.classname));
+}
+
+bool Bot::HasLiveBreakable() const
+{
+	return m_breakableEntity != nullptr && !m_breakableEntity->free &&
+		m_breakableEntity->serialnumber == m_breakableSerial && CanAttackBreakable(m_breakableEntity, m_stockBreakable);
+}
+
+void Bot::SetBreakableTarget(edict_t* entity, const Vector& aim, bool stockBreakable)
+{
+	m_breakableEntity = entity;
+	m_breakableSerial = entity->serialnumber;
+	m_stockBreakable = stockBreakable;
+	m_breakable = aim;
+}
+
 void Bot::CheckTouchEntity(edict_t* entity)
 {
-	if (FNullEnt(entity))
+	if (entity == nullptr || entity->free || FNullEnt(entity) || (entity->v.flags & FL_KILLME))
 		return;
 
 	// if we won't be able to break it, don't try
@@ -1319,8 +1911,14 @@ void Bot::CheckTouchEntity(edict_t* entity)
 	}
 
 	// see if it's breakable
-	if ((FClassnameIs(entity, "func_breakable") || (FClassnameIs(entity, "func_pushable") && (entity->v.spawnflags & SF_PUSH_BREAKABLE)) || FClassnameIs(entity, "func_wall")) && entity->v.health > 0.0f && entity->v.health < ebot_breakable_health_limit.GetFloat())
+	const bool stockBreakable = FClassnameIs(entity, "func_breakable") ||
+		(FClassnameIs(entity, "func_pushable") && (entity->v.spawnflags & SF_PUSH_BREAKABLE)) || FClassnameIs(entity, "func_wall");
+	if (!stockBreakable && m_localNavigation.active)
+		return;
+
+	if (CanAttackBreakable(entity, stockBreakable))
 	{
+		const int serial = entity->serialnumber;
 		edict_t* me = pev->pContainingEntity;
 		TraceResult tr{};
 		TraceHull(EyePosition(), m_destOrigin, false, point_hull, me, &tr);
@@ -1329,10 +1927,10 @@ void Bot::CheckTouchEntity(edict_t* entity)
 		TraceHull(pev->origin, m_destOrigin, false, head_hull, me, &tr2);
 
 		// double check
-		if ((!FNullEnt(tr.pHit) && tr.pHit == entity) || (!FNullEnt(tr2.pHit) && tr2.pHit == entity))
+		if ((tr.pHit == entity || tr2.pHit == entity) && entity->serialnumber == serial &&
+			CanAttackBreakable(entity, stockBreakable))
 		{
-			m_breakableEntity = entity;
-			m_breakable = (!FNullEnt(tr.pHit) && tr.pHit == entity) ? tr.vecEndPos : ((GetEntityOrigin(entity) * 0.5f) + (tr2.vecEndPos * 0.5f));
+			SetBreakableTarget(entity, tr.pHit == entity ? tr.vecEndPos : GetEntityOrigin(entity) * 0.5f + tr2.vecEndPos * 0.5f, stockBreakable);
 			m_destOrigin = m_breakable;
 
 			if (pev->origin.z > m_breakable.z)
@@ -1341,6 +1939,8 @@ void Bot::CheckTouchEntity(edict_t* entity)
 				m_campButtons = pev->button & IN_DUCK;
 
 			PushTask(TASK_DESTROYBREAKABLE, TASKPRI_SHOOTBREAKABLE, -1, 1.0f, false);
+			if (!stockBreakable || GetEntityBreakableRule(entity) != EntityBreakableRule::Default || HasEnemyOnlyBreakableRule(entity))
+				return;
 
 			if (pev->origin.z > m_breakable.z) // make bots smarter
 			{
@@ -1371,8 +1971,7 @@ void Bot::CheckTouchEntity(edict_t* entity)
 
 					if ((!FNullEnt(tr.pHit) && tr.pHit == entity) || (!FNullEnt(tr2.pHit) && tr2.pHit == entity))
 					{
-						enemy->m_breakableEntity = entity;
-						enemy->m_breakable = (!FNullEnt(tr.pHit) && tr.pHit == entity) ? tr.vecEndPos : ((GetEntityOrigin(entity) * 0.5f) + (tr2.vecEndPos * 0.5f));
+						enemy->SetBreakableTarget(entity, tr.pHit == entity ? tr.vecEndPos : GetEntityOrigin(entity) * 0.5f + tr2.vecEndPos * 0.5f, true);
 
 						if (enemy->pev->origin.z > enemy->m_breakable.z)
 							enemy->m_campButtons = IN_DUCK;
@@ -1411,8 +2010,7 @@ void Bot::CheckTouchEntity(edict_t* entity)
 
 					if ((!FNullEnt(tr.pHit) && tr.pHit == entity) || (!FNullEnt(tr2.pHit) && tr2.pHit == entity))
 					{
-						bot->m_breakableEntity = entity;
-						bot->m_breakable = (!FNullEnt(tr.pHit) && tr.pHit == entity) ? tr.vecEndPos : ((GetEntityOrigin(entity) * 0.5f) + (tr2.vecEndPos * 0.5f));
+						bot->SetBreakableTarget(entity, tr.pHit == entity ? tr.vecEndPos : GetEntityOrigin(entity) * 0.5f + tr2.vecEndPos * 0.5f, true);
 
 						if (bot->m_currentWeapon == WEAPON_KNIFE)
 							bot->m_destOrigin = bot->m_breakable;
@@ -1432,7 +2030,7 @@ void Bot::CheckTouchEntity(edict_t* entity)
 
 void Bot::SetEnemy(edict_t* entity)
 {
-	if (FNullEnt(entity))
+	if (FNullEnt(entity) || IsAmxxUserIgnored(entity) || !AllowsEntityBreakableRule(entity))
 	{
 		m_enemy = nullptr;
 		m_enemyOrigin = nullvec;
@@ -1450,7 +2048,7 @@ void Bot::SetEnemy(edict_t* entity)
 
 void Bot::SetLastEnemy(edict_t* entity)
 {
-	if (FNullEnt(entity))
+	if (FNullEnt(entity) || IsAmxxUserIgnored(entity) || !AllowsEntityBreakableRule(entity))
 	{
 		m_lastEnemy = nullptr;
 		m_lastEnemyOrigin = nullvec;
@@ -1530,10 +2128,6 @@ int Bot::FindWaypoint(bool skipLag)
 		if (skip)
 			continue;
 
-		// skip if isn't visible
-		if (!IsVisible(g_waypoint->GetPath(at)->origin, GetEntity()))
-			continue;
-
 		// cts with hostages should not pick
 		if (m_team == TEAM_COUNTER && HasHostage())
 			continue;
@@ -1542,7 +2136,11 @@ int Bot::FindWaypoint(bool skipLag)
 		if (IsValidWaypoint(m_currentWaypointIndex) && !g_waypoint->IsConnected(m_currentWaypointIndex, at))
 			continue;
 
-		// ignore non-reacheable nodes...
+		// Cull disconnected and noncompetitive nodes before any visibility trace.
+		const float distance = (pev->origin - g_waypoint->GetPath(at)->origin).GetLengthSquared();
+		if ((lessIndex[0] >= 0 && distance >= lessDist[2]) ||
+			!IsVisible(g_waypoint->GetPath(at)->origin, GetEntity()))
+			continue;
 		if (!g_waypoint->IsNodeReachable(m_waypoint.origin, g_waypoint->GetPath(at)->origin))
 			continue;
 
@@ -1552,9 +2150,6 @@ int Bot::FindWaypoint(bool skipLag)
 			busy = at;
 			continue;
 		}
-
-		// if we're still here, find some close nodes
-		float distance = (pev->origin - g_waypoint->GetPath(at)->origin).GetLengthSquared();
 
 		if (distance < lessDist[0])
 		{
@@ -1634,7 +2229,8 @@ Vector SmoothMaxMax(const Vector& one, const Vector& second, const Vector& third
 void Bot::SetWaypointOrigin(void)
 {
 	m_waypointOrigin = m_waypoint.origin;
-	if (ebot_path_smoothing.GetBool())
+	const bool preciseTraversal = (m_currentTravelFlags & (PATHFLAG_JUMP | PATHFLAG_DROP | PATHFLAG_LADDER)) != 0;
+	if (ebot_path_smoothing.GetBool() && !preciseTraversal)
 	{
 		bool isSmooth = false;
 		if (IsOnLadder())
@@ -1688,7 +2284,7 @@ void Bot::SetWaypointOrigin(void)
 	}
 
 	const float radius = static_cast<float>(m_waypoint.radius);
-	if (radius > 0.0f)
+	if (radius > 0.0f && !preciseTraversal)
 	{
 		MakeVectors(Vector(pev->angles.x, AngleNormalize(pev->angles.y + CRandomFloat(-90.0f, 90.0f)), 0.0f));
 		int sPoint = -1;
@@ -2023,6 +2619,8 @@ bool Bot::HeadTowardWaypoint(void)
 	if (m_navNode.IsEmpty())
 		return false;
 
+	RecordNavigation(m_currentWaypointIndex, m_prevWptIndex, false);
+	++m_visits;
 	m_navNode.Shift(); // advance in list
 	m_currentTravelFlags = 0; // reset travel flags (jumping etc)
 
@@ -2048,6 +2646,13 @@ bool Bot::HeadTowardWaypoint(void)
 			}
 		}
 
+		if (FailedLink(m_currentWaypointIndex, destIndex) ||
+			((m_currentTravelFlags & PATHFLAG_JUMP) && !(g_waypoint->GetPath(destIndex)->flags & (WAYPOINT_LADDER | WAYPOINT_LIFT)) &&
+			!HasLandingSupport(g_waypoint->GetPath(destIndex)->origin, (g_waypoint->GetPath(destIndex)->flags & WAYPOINT_CROUCH) != 0, &m_rejectReason)))
+		{
+			RejectLink(m_currentWaypointIndex, destIndex, false);
+			return false;
+		}
 		ChangeWptIndex(destIndex);
 		SetWaypointOrigin();
 
@@ -2652,41 +3257,41 @@ void Bot::FacePosition(void)
 	if (!m_isAlive)
 		return;
 	
-	// predict enemy
-	if (m_aimFlags & AIM_ENEMY && !FNullEnt(m_enemy))
+	// Derive each frame from the latest aim sample, never from a previous lead.
+	Vector aim = m_lookAt;
+	if ((m_aimFlags & AIM_ENEMY) && !FNullEnt(m_enemy) && m_script.aimUntil <= engine->GetTime())
 	{
 		extern ConVar ebot_ping;
-		if (ebot_ping.GetBool() && ebot_ping_affects_aim.GetBool())
+		const float now = engine->GetTime();
+		const bool delayed = ebot_ping.GetBool() && ebot_ping_affects_aim.GetBool();
+		if (delayed)
 		{
-			if (m_trackTime < engine->GetTime())
+			if (m_trackTime <= now || m_trackedEnemy.Resolve() != m_enemy)
 			{
-				m_tempAim = m_lookAt;
+				m_trackedEnemy.Set(m_enemy);
+				m_tempAim = aim;
 				m_tempVel = m_enemy->v.velocity;
-				m_trackTime = AddTime(float(m_ping[2]) * 0.0025f);
+				m_trackTime = now + cclampf(float(m_ping[2]) * 0.0025f, 0, 0.35f);
 			}
 			else
 			{
-				m_tempAim.x += m_tempVel.x * g_pGlobals->frametime;
-				m_tempAim.y += m_tempVel.y * g_pGlobals->frametime;
-
-				// careful only
-				if (m_personality == PERSONALITY_CAREFUL)
-					m_tempAim.z += m_tempVel.z * g_pGlobals->frametime;
+				const Vector vel = m_personality == PERSONALITY_CAREFUL ? m_tempVel : m_tempVel.SkipZ();
+				m_tempAim += vel * g_pGlobals->frametime;
 			}
-
-			// set position
-			m_lookAt = m_tempAim;
+			aim = m_tempAim;
 		}
-		else
+		if (ebot_prediction.GetBool())
 		{
-			const Vector enemyVel = m_enemy->v.velocity;
-			m_lookAt.x += enemyVel.x * g_pGlobals->frametime;
-			m_lookAt.y += enemyVel.y * g_pGlobals->frametime;
-			m_lookAt.z += enemyVel.z * g_pGlobals->frametime;
+			const Vector velocity = delayed ? m_tempVel : m_enemy->v.velocity;
+			const float lead = cclampf(g_pGlobals->frametime, 0, 0.05f) + cclampf(m_skill * 0.0005f, 0, 0.05f);
+			aim += PredictedOffset(velocity, lead, 24.0f);
 		}
-
-		m_playerTargetTime = engine->GetTime();
+		else if (!delayed)
+			aim += m_enemy->v.velocity * g_pGlobals->frametime;
+		m_playerTargetTime = now;
 	}
+	else
+		m_trackTime = 0;
 
 	// no spinbot please...
 	if (m_lastAimTime < engine->GetTime() - 1.0f)
@@ -2698,7 +3303,7 @@ void Bot::FacePosition(void)
 	if (ebot_aim_type.GetInt() == 2)
 	{
 		m_idealAngles = pev->v_angle;
-		Vector direction = (m_lookAt - EyePosition()).ToAngles() + pev->punchangle;
+		Vector direction = (aim - EyePosition()).ToAngles() + pev->punchangle;
 		direction.x = -direction.x; // invert for engine
 
 		const float aimSpeed = ((m_skill * 0.033f) + 9.0f) * m_aimInterval;
@@ -2717,7 +3322,7 @@ void Bot::FacePosition(void)
 		return;
 	}
 
-	if (FNullEnt(m_enemy) && FNullEnt(m_breakableEntity))
+	if (FNullEnt(m_enemy) && !HasLiveBreakable())
 	{
 		if (IsOnLadder() || m_waypointFlags & WAYPOINT_LADDER)
 			m_aimStopTime = 0.0f;
@@ -2729,7 +3334,7 @@ void Bot::FacePosition(void)
 		m_aimStopTime = 0.0f;
 
 	// adjust all body and view angles to face an absolute vector
-	Vector direction = (m_lookAt - EyePosition()).ToAngles() + pev->punchangle;
+	Vector direction = (aim - EyePosition()).ToAngles() + pev->punchangle;
 	direction.x = -direction.x; // invert for engine
 
 	float accelerate = float(m_skill) * 40.0f;

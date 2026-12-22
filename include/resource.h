@@ -42,9 +42,9 @@
 #endif
 
 // E-BOT Version
-#define PRODUCT_VERSION_DWORD 1,7,0,13
-#define PRODUCT_VERSION "1.07 R13"
-#define PRODUCT_VERSION_F 1.07
+#define PRODUCT_VERSION_DWORD 1,8,0,0
+#define PRODUCT_VERSION "1.08-dev"
+#define PRODUCT_VERSION_F 1.08
 
 // general product information
 #define PRODUCT_NAME "E-BOT LEGACY"

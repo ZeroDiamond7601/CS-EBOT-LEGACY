@@ -39,6 +39,99 @@ static float updateTimer;
 static bool waypointLoadPending;
 static unsigned int waypointLoadGeneration;
 
+static constexpr struct
+{
+	const char* group;
+	WaypointMenuScreen screen;
+	int key;
+	const char* command;
+	const char* label;
+	WaypointDraftAction action;
+} waypointDraftActions[] = {
+	{"edit", WaypointMenuScreen::Draft, 1, "start", "Start draft", WaypointDraftAction::Start},
+	{"edit", WaypointMenuScreen::Draft, 2, "place", "Place waypoint here", WaypointDraftAction::Place},
+	{"edit", WaypointMenuScreen::Draft, 3, "undo", "Undo edit", WaypointDraftAction::Undo},
+	{"edit", WaypointMenuScreen::Draft, 4, "redo", "Redo edit", WaypointDraftAction::Redo},
+	{"edit", WaypointMenuScreen::Draft, 5, "preview", "Show latest placement", WaypointDraftAction::Preview},
+	{"edit", WaypointMenuScreen::Draft, 6, "discard", "Discard draft", WaypointDraftAction::Discard},
+	{"edit", WaypointMenuScreen::Draft, 7, "mark", "Mark waypoint at crosshair", WaypointDraftAction::Mark},
+	{"link", WaypointMenuScreen::DraftLinks, 1, "connect", "Connect to aimed waypoint", WaypointDraftAction::Connect},
+	{"link", WaypointMenuScreen::DraftLinks, 2, "connect-both", "Connect both ways", WaypointDraftAction::ConnectBoth},
+	{"link", WaypointMenuScreen::DraftLinks, 3, "preview", "Inspect links to aimed waypoint", WaypointDraftAction::PreviewLink},
+	{"link", WaypointMenuScreen::DraftLinks, 4, "disconnect", "Disconnect outgoing link", WaypointDraftAction::Disconnect},
+	{"link", WaypointMenuScreen::DraftLinks, 5, "disconnect-both", "Disconnect both ways", WaypointDraftAction::DisconnectBoth},
+	{"edit", WaypointMenuScreen::DraftLinks, 6, "move", "Move marked waypoint here", WaypointDraftAction::Move},
+	{"edit", WaypointMenuScreen::DraftLinks, 7, "delete", "Delete marked waypoint", WaypointDraftAction::Delete},
+	{"edit", WaypointMenuScreen::DraftReview, 1, "validate", "Validate draft", WaypointDraftAction::Validate},
+	{"edit", WaypointMenuScreen::DraftReview, 2, "apply", "Validate, save, and apply", WaypointDraftAction::Apply},
+	{"edit", WaypointMenuScreen::DraftTools, 1, "select", "Toggle aimed waypoint in selection", WaypointDraftAction::Select},
+	{"edit", WaypointMenuScreen::DraftTools, 2, "clear-selection", "Clear selection", WaypointDraftAction::ClearSelection},
+	{"edit", WaypointMenuScreen::DraftTools, 3, "snap", "Snap marked waypoint to floor", WaypointDraftAction::Snap},
+	{"link", WaypointMenuScreen::DraftTools, 4, "bridge", "Bridge to aimed waypoint", WaypointDraftAction::Bridge},
+	{"area", WaypointMenuScreen::DraftArea, 1, "mark", "Mark corner at crosshair", WaypointDraftAction::MarkAreaCorner},
+	{"area", WaypointMenuScreen::DraftArea, 2, "preview", "Preview box", WaypointDraftAction::PreviewArea},
+	{"area", WaypointMenuScreen::DraftArea, 3, "select", "Select waypoints in box", WaypointDraftAction::SelectArea},
+	{"area", WaypointMenuScreen::DraftArea, 4, "floor", "Select on first corner's floor", WaypointDraftAction::SelectAreaFloor},
+	{"area", WaypointMenuScreen::DraftArea, 5, "reset", "Clear marked corners", WaypointDraftAction::ResetArea},
+	{"route", WaypointMenuScreen::DraftRoutes, 1, "start", "Mark route start at crosshair", WaypointDraftAction::Mark},
+	{"route", WaypointMenuScreen::DraftRoutes, 2, "mark", "Mark route end at crosshair", WaypointDraftAction::MarkRouteEnd},
+	{"route", WaypointMenuScreen::DraftRoutes, 3, "preview", "Preview both directions", WaypointDraftAction::PreviewRoutes},
+	{"edit", WaypointMenuScreen::DraftFlags, 0, "flag", nullptr, WaypointDraftAction::ToggleFlag},
+	{"edit", WaypointMenuScreen::DraftSetFlags, 0, "flag-set", nullptr, WaypointDraftAction::SetSelectedFlag},
+	{"edit", WaypointMenuScreen::DraftClearFlags, 0, "flag-clear", nullptr, WaypointDraftAction::ClearSelectedFlag},
+	{"link", WaypointMenuScreen::DraftLinks, 0, "inspect", nullptr, WaypointDraftAction::PreviewLink}
+};
+
+static void RunWaypointDraftAction(edict_t* ent, WaypointDraftAction action, const char* target = nullptr);
+
+static constexpr struct
+{
+	const char* command;
+	const char* label;
+	WaypointRouteAction action;
+} waypointRouteActions[] = {
+	{"start", "Start recording", WaypointRouteAction::Start},
+	{"pause", "Pause recording", WaypointRouteAction::Pause},
+	{"resume", "Resume recording", WaypointRouteAction::Resume},
+	{"finish", "Finish and preview", WaypointRouteAction::Finish},
+	{"preview", "Show route preview", WaypointRouteAction::Preview},
+	{"accept", "Accept route into draft", WaypointRouteAction::Accept},
+	{"discard", "Discard recording", WaypointRouteAction::Discard},
+	{"retry", "Retry latest jump, ladder, or drop", WaypointRouteAction::RetryTraversal}
+};
+
+static void RunWaypointRouteAction(edict_t* ent, WaypointRouteAction action);
+
+static constexpr struct
+{
+	const char* command;
+	const char* label;
+	WaypointFillAction action;
+} waypointFillActions[] = {
+	{"mark", "Mark corner at crosshair", WaypointFillAction::Mark},
+	{"seed", "Seed fill at crosshair", WaypointFillAction::Seed},
+	{"preview", "Show fill preview", WaypointFillAction::Preview},
+	{"accept", "Accept fill into draft", WaypointFillAction::Accept},
+	{"discard", "Discard fill", WaypointFillAction::Discard}
+};
+
+static void RunWaypointFillAction(edict_t* ent, WaypointFillAction action);
+
+static constexpr struct
+{
+	const char* command;
+	const char* label;
+	WaypointOptimizationAction action;
+} waypointOptimizationActions[] = {
+	{"preview", "Build pruning preview", WaypointOptimizationAction::Preview},
+	{"show", "Show this page in console", WaypointOptimizationAction::Show},
+	{"accept", "Accept changes into draft", WaypointOptimizationAction::Accept},
+	{"discard", "Discard optimizer preview", WaypointOptimizationAction::Discard}
+};
+
+static void RunWaypointOptimizationAction(edict_t* ent, WaypointOptimizationAction action, const char* page = nullptr);
+extern ConVar ebot_analyze_optimize_spacing;
+
 static void LoadMapWaypoints(void)
 {
 	const char* generation = CMD_ARGV(1);
@@ -78,8 +171,70 @@ void ebotVersionMSG(edict_t* entity = nullptr)
 		ServerPrintNoTag("%s", versionData);
 }
 
+namespace
+{
+char profileScopeText[] = "\\yBehavior profiles\\w\v\v1. All bots\v2. Terrorists\v3. Counter-Terrorists\v\v0. Back";
+char profileChoiceText[] = "\\ySet behavior profile\\w\v\v1. Default\v2. Aggressive\v3. Defensive\v4. Support\v5. Mixed\v6. Use team config\v\v0. Back";
+MenuText profileScopeMenu{0x207, profileScopeText};
+MenuText profileChoiceMenu{0x23f, profileChoiceText};
+const char* const profileNames[] = {"default", "aggressive", "defensive", "support", "mixed", "auto"};
+
+void ApplyProfileCommand(edict_t* ent, int scope, int choice)
+{
+	int changed = 0;
+	if (scope && choice >= 0 && choice <= 5)
+	{
+		for (int slot = 1; slot <= 32; ++slot)
+		{
+			Bot* bot = g_botManager->GetBot(slot - 1);
+			if (!bot || (scope > 0 && scope != slot) || (scope == -2 && bot->m_team != TEAM_TERRORIST) ||
+				(scope == -3 && bot->m_team != TEAM_COUNTER))
+				continue;
+			bot->ConfigureProfile(choice == 5 ? -1 : choice == 4 ? 1 + changed % 3 : choice);
+			++changed;
+		}
+	}
+	char message[150];
+	if (changed)
+		snprintf(message, sizeof(message), "Applied %s to %d bots.", profileNames[choice], changed);
+	else
+		snprintf(message, sizeof(message), "No bots changed. Use ebot profile <1-32|all|t|ct> <default|aggressive|defensive|support|mixed|auto>");
+	if (IsValidPlayer(ent))
+		ClientPrint(ent, print_console, "%s", message);
+	else
+		ServerPrintNoTag("%s", message);
+}
+}
+
 int BotCommandHandler_O(edict_t* ent, const String& arg0, const String& arg1, const String& arg2, const String& arg3, const String& arg4, const String /*&arg5*/)
 {
+	if (!cstricmp(arg0, "profile"))
+	{
+		if (IsNullString(arg1) && IsValidPlayer(ent))
+			DisplayMenuToClient(ent, &profileScopeMenu);
+		else
+		{
+			int scope = !cstricmp(arg1, "all") ? -1 : !cstricmp(arg1, "t") ? -2 : !cstricmp(arg1, "ct") ? -3 : 0;
+			if (!scope)
+			{
+				for (const char* p = arg1.GetBuffer(); p && *p; ++p)
+				{
+					if (*p < '0' || *p > '9' || scope > 3)
+					{
+						scope = 0;
+						break;
+					}
+					scope = scope * 10 + *p - '0';
+				}
+			}
+			int choice = -1;
+			for (int i = 0; i < ARRAYSIZE_HLSDK(profileNames); ++i)
+				if (!cstricmp(arg2, profileNames[i]))
+					choice = i;
+			ApplyProfileCommand(ent, scope, choice);
+		}
+		return 1;
+	}
 	if (cstricmp(arg0, "addbot") == 0 || cstricmp(arg0, "add") == 0 ||
 		cstricmp(arg0, "addbot_hs") == 0 || cstricmp(arg0, "addhs") == 0 ||
 		cstricmp(arg0, "addbot_t") == 0 || cstricmp(arg0, "add_t") == 0 ||
@@ -248,7 +403,15 @@ int BotCommandHandler_O(edict_t* ent, const String& arg0, const String& arg1, co
 		const char* waypointHelp =
 			"ebot wp status          - show waypoint load and analyzer status\n"
 			"ebot wp counts          - count waypoints by flag\n"
-			"ebot wp search <flag> [page] - list matching waypoints";
+			"ebot wp search <flag> [page] - list matching waypoints\n"
+			"ebot wp teleport <index> - move an in-game admin to a waypoint\n"
+			"ebot wp edit <action>   - edit an isolated waypoint draft\n"
+			"ebot wp link <action>   - connect or preview draft waypoints\n"
+			"ebot wp route <action>  - inspect a draft route in both directions\n"
+			"ebot wp record <action> - record walking and traversal links for a waypoint draft\n"
+			"ebot wp fill <action>   - generate waypoints in a marked area\n"
+			"ebot wp area <action>   - select draft waypoints in a marked area\n"
+			"ebot wp optimize <action> - preview and prune open-ground waypoints";
 		if (FNullEnt(ent) || ent == g_hostEntity)
 			ServerPrintNoTag("%s", waypointHelp);
 		else
@@ -283,7 +446,6 @@ int BotCommandHandler_O(edict_t* ent, const String& arg0, const String& arg1, co
 				ServerPrintNoTag("ebot wp load           - wload the waypoint file from hard disk");
 				ServerPrintNoTag("ebot wp check          - checks if all waypoints connections are valid");
 				ServerPrintNoTag("ebot wp cache          - cache nearest waypoint");
-				ServerPrintNoTag("ebot wp teleport       - teleport hostile to specified waypoint");
 				ServerPrintNoTag("ebot wp setradius      - manually sets the wayzone radius for this waypoint");
 				ServerPrintNoTag("ebot path autodistance - opens menu for setting autopath maximum distance");
 				ServerPrintNoTag("ebot path cache        - remember the nearest to player waypoint");
@@ -331,6 +493,11 @@ int BotCommandHandler_O(edict_t* ent, const String& arg0, const String& arg1, co
 	// some debug routines
 	else if (cstricmp(arg0, "debug") == 0)
 	{
+		if (!cstricmp(arg1, "fire") || !cstricmp(arg1, "firing"))
+		{
+			NavigationCommand(ent, !cstricmp(arg2, "stats") ? "firestats" : "fire");
+			return 1;
+		}
 		// test random number generator
 		if (cstricmp(arg0, "randgen") == 0)
 		{
@@ -339,9 +506,14 @@ int BotCommandHandler_O(edict_t* ent, const String& arg0, const String& arg1, co
 		}
 	}
 
-	// Waypoint inspection also works on dedicated servers.
+	// Waypoint inspection, teleport, and drafts also work on dedicated servers.
 	else if (cstricmp(arg0, "waypoint") == 0 || cstricmp(arg0, "wp") == 0 || cstricmp(arg0, "wpt") == 0)
 	{
+		if (cstricmp(arg1, "inspect") == 0)
+		{
+			NavigationCommand(ent, arg2.GetBuffer());
+			return 1;
+		}
 		if (cstricmp(arg1, "status") == 0)
 		{
 			g_waypoint->PrintStatus(ent);
@@ -355,6 +527,98 @@ int BotCommandHandler_O(edict_t* ent, const String& arg0, const String& arg1, co
 		if (cstricmp(arg1, "search") == 0)
 		{
 			g_waypoint->PrintFlagSearch(ent, arg2.GetBuffer(), arg3.GetBuffer());
+			return 1;
+		}
+		if (cstricmp(arg1, "teleport") == 0)
+		{
+			g_waypoint->TeleportToWaypoint(ent, arg2.GetBuffer());
+			return 1;
+		}
+		if (cstricmp(arg1, "record") == 0)
+		{
+			for (const auto& item : waypointRouteActions)
+			{
+				if (cstricmp(arg2, item.command) == 0)
+				{
+					RunWaypointRouteAction(ent, item.action);
+					return 1;
+				}
+			}
+			constexpr char usage[] = "Usage: ebot wp record <start|pause|resume|finish|preview|accept|discard|retry>";
+			if (FNullEnt(ent) || ent == g_hostEntity)
+				ServerPrintNoTag("%s", usage);
+			else
+				ClientPrint(ent, print_console, "%s", usage);
+			return 1;
+		}
+		if (cstricmp(arg1, "fill") == 0)
+		{
+			for (const auto& item : waypointFillActions)
+			{
+				if (cstricmp(arg2, item.command) == 0)
+				{
+					RunWaypointFillAction(ent, item.action);
+					return 1;
+				}
+			}
+			constexpr char usage[] = "Usage: ebot wp fill <mark|seed|preview|accept|discard>";
+			if (FNullEnt(ent) || ent == g_hostEntity)
+				ServerPrintNoTag("%s", usage);
+			else
+				ClientPrint(ent, print_console, "%s", usage);
+			return 1;
+		}
+		if (cstricmp(arg1, "optimize") == 0)
+		{
+			if (cstricmp(arg2, "selected") == 0)
+			{
+				RunWaypointOptimizationAction(ent, WaypointOptimizationAction::PreviewSelected, arg3.GetBuffer());
+				return 1;
+			}
+			if (cstricmp(arg2, "spacing") == 0)
+			{
+				RunWaypointOptimizationAction(ent, WaypointOptimizationAction::Spacing, arg3.GetBuffer());
+				return 1;
+			}
+			for (const auto& item : waypointOptimizationActions)
+			{
+				if (cstricmp(arg2, item.command) == 0)
+				{
+					RunWaypointOptimizationAction(ent, item.action, arg3.GetBuffer());
+					return 1;
+				}
+			}
+			constexpr char usage[] = "Usage: ebot wp optimize <preview|selected> [open|corridor|duplicates|radius|links|all], "
+				"show [page], accept, discard, or spacing [on|off]";
+			if (FNullEnt(ent) || ent == g_hostEntity)
+				ServerPrintNoTag("%s", usage);
+			else
+				ClientPrint(ent, print_console, "%s", usage);
+			return 1;
+		}
+		const bool draftLink = cstricmp(arg1, "link") == 0;
+		const bool draftRoute = cstricmp(arg1, "route") == 0;
+		const bool draftArea = cstricmp(arg1, "area") == 0;
+		if (draftLink || draftRoute || draftArea || cstricmp(arg1, "edit") == 0)
+		{
+			for (const auto& item : waypointDraftActions)
+			{
+				if (cstricmp(arg1, item.group) == 0 && cstricmp(arg2, item.command) == 0)
+				{
+					RunWaypointDraftAction(ent, item.action, arg3.GetBuffer());
+					return 1;
+				}
+			}
+			const char* usage = draftLink ?
+				"Usage: ebot wp link <connect|connect-both|disconnect|disconnect-both|inspect|preview|bridge> [index]" :
+				draftRoute ? "Usage: ebot wp route <start|mark|preview> [index]" :
+				draftArea ? "Usage: ebot wp area <mark|select|floor|reset> or ebot wp area preview [floor]" :
+				"Usage: ebot wp edit <start|place|undo|redo|preview|discard|validate|apply>, "
+				"<mark|move|delete|select|snap> [index], clear-selection, or <flag|flag-set|flag-clear> <name>";
+			if (FNullEnt(ent) || ent == g_hostEntity)
+				ServerPrintNoTag("%s", usage);
+			else
+				ClientPrint(ent, print_console, "%s", usage);
 			return 1;
 		}
 
@@ -549,21 +813,6 @@ int BotCommandHandler_O(edict_t* ent, const String& arg0, const String& arg1, co
 		else if (cstricmp(arg1, "cache") == 0)
 			g_waypoint->CacheWaypoint();
 
-		// teleport player to specified waypoint
-		else if (cstricmp(arg1, "teleport") == 0)
-		{
-			const int teleportPoint = catoi(arg2);
-
-			if (IsValidWaypoint(teleportPoint))
-			{
-				(*g_engfuncs.pfnSetOrigin) (g_hostEntity, g_waypoint->GetPath(teleportPoint)->origin);
-				g_waypointOn = true;
-
-				ServerPrint("Player '%s' teleported to waypoint #%d (x:%.1f, y:%.1f, z:%.1f)", GetEntityName(g_hostEntity), teleportPoint, g_waypoint->GetPath(teleportPoint)->origin.x, g_waypoint->GetPath(teleportPoint)->origin.y, g_waypoint->GetPath(teleportPoint)->origin.z);
-				g_editNoclip = true;
-			}
-		}
-
 		// displays waypoint menu
 		else if (cstricmp(arg1, "menu") == 0)
 			DisplayMenuToClient(g_hostEntity, &g_menus[9]);
@@ -726,7 +975,7 @@ void LoadEntityData(void)
 	{
 		entity = i < engine->GetMaxClients() ? INDEXENT(i + 1) : nullptr;
 
-		if (FNullEnt(entity) || entity->free || !(entity->v.flags & (FL_CLIENT | FL_FAKECLIENT)))
+		if (entity == nullptr || FNullEnt(entity) || entity->free || !(entity->v.flags & (FL_CLIENT | FL_FAKECLIENT)))
 		{
 			g_clients[i] = Clients{};
 			g_clients[i].wpIndex = -1;
@@ -759,7 +1008,7 @@ void LoadEntityData(void)
 
 			// keep the clipping mode enabled, or it can be turned off after new round has started
 			if (g_hostEntity == entity && g_editNoclip && g_waypointOn)
-				g_hostEntity->v.movetype = MOVETYPE_NOCLIP;
+				entity->v.movetype = MOVETYPE_NOCLIP;
 
 			g_clients[i].origin = GetEntityOrigin(entity);
 			if (g_clients[i].getWPTime + 1.25f < engine->GetTime() || (g_clients[i].wpIndex == -1 && g_clients[i].wpIndex2 == -1))
@@ -1328,6 +1577,7 @@ void ClientDisconnect(edict_t* ent)
 	const int i = ent != nullptr ? ENTINDEX(ent) - 1 : -1;
 	if (i >= 0 && i < ARRAYSIZE_HLSDK(g_clients))
 	{
+		g_waypoint->CancelEditDraft(ent);
 		g_clients[i] = Clients{};
 		g_clients[i].index = g_clients[i].wpIndex = g_clients[i].wpIndex2 = -1;
 		g_clients[i].team = TEAM_COUNT;
@@ -1346,7 +1596,7 @@ void ClientDisconnect(edict_t* ent)
 	(*g_functionTable.pfnClientDisconnect) (ent);
 }
 
-static bool HasEBotAdminAccess(edict_t* ent)
+bool HasEBotAdminAccess(edict_t* ent)
 {
 	if (!IsValidPlayer(ent) || (ent->v.flags & FL_FAKECLIENT))
 		return false;
@@ -1366,6 +1616,785 @@ static bool HasEBotAdminAccess(edict_t* ent)
 	return !IsNullString(supplied) && cstrcmp(password, supplied) == 0;
 }
 
+static constexpr int WaypointMenuBack = 1 << 9;
+
+static void DisplayWaypointMenu(edict_t* ent, Clients& client, WaypointMenuScreen screen,
+	const String& text, int slots, int page = -1)
+{
+	snprintf(client.waypointMenuText, sizeof(client.waypointMenuText), "%s", text.GetBuffer());
+	client.waypointMenu = MenuText{slots, client.waypointMenuText};
+	client.waypointMenuScreen = screen;
+	client.waypointMenuPage = page;
+	client.waypointMenuRevision = g_waypoint->GetActiveGraphRevision();
+	DisplayMenuToClient(ent, &client.waypointMenu);
+}
+
+static void ShowWaypointMenu(edict_t* ent, Clients& client)
+{
+	int slots = WaypointMenuBack | 0x1fb;
+	String text = FormatBuffer("\\yWaypoint Menu\\w\v\v"
+		"1. Teleport to Waypoint\v"
+		"2. After action: %s\v",
+		client.keepWaypointMenuOpen ? "Keep menu open" : "Close menu");
+	if (!IsDedicatedServer() && ent == g_hostEntity)
+	{
+		slots |= 1 << 2;
+		text += "3. Edit Waypoints\v";
+	}
+	text += "4. Inspect Waypoints\v5. Waypoint Draft\v6. Route Recorder\v7. Waypoint Fill\v"
+		"8. Waypoint Optimizer\v9. Route Preview\v\v0. Back";
+	DisplayWaypointMenu(ent, client, WaypointMenuScreen::Main, text, slots);
+}
+
+static void ShowWaypointRouteMenu(edict_t* ent, Clients& client)
+{
+	const auto draft = g_waypoint->GetDraftStatus(ent);
+	const auto route = g_waypoint->GetRouteStatus(ent);
+	int slots = WaypointMenuBack;
+	String text = "\\yRoute Recorder\\w\v";
+	if (draft.exists && !draft.owned)
+		text += "Another admin owns the draft.\v\v";
+	else
+	{
+		switch (route.state)
+		{
+		case WaypointRouteState::Idle:
+			text += "Ready to record a route.\v\v";
+			slots |= 1;
+			break;
+		case WaypointRouteState::Recording:
+			text += FormatBuffer("Recording (%d samples)\v\v", route.samples);
+			slots |= (1 << 1) | (1 << 3) | (1 << 6);
+			break;
+		case WaypointRouteState::Paused:
+			text += FormatBuffer("Paused (%d samples)\v\v", route.samples);
+			slots |= (1 << 3) | (1 << 6);
+			if (route.canResume)
+				slots |= 1 << 2;
+			break;
+		case WaypointRouteState::Ready:
+			text += FormatBuffer("Finished (%d samples)\v\v", route.samples);
+			slots |= (1 << 4) | (1 << 6);
+			if (route.planned)
+				slots |= 1 << 5;
+			if (route.canRetryTraversal)
+				slots |= 1 << 7;
+			break;
+		}
+	}
+	for (int i = 0; i < ARRAYSIZE_HLSDK(waypointRouteActions); ++i)
+	{
+		if (slots & (1 << i))
+			text += FormatBuffer("%d. %s\v", i + 1, waypointRouteActions[i].label);
+	}
+	text += "\v0. Back";
+	DisplayWaypointMenu(ent, client, WaypointMenuScreen::RouteRecorder, text, slots);
+}
+
+static void ShowWaypointFillMenu(edict_t* ent, Clients& client)
+{
+	const auto draft = g_waypoint->GetDraftStatus(ent);
+	const auto fill = g_waypoint->GetFillStatus(ent);
+	int slots = WaypointMenuBack;
+	String text = "\\yWaypoint Fill\\w\v";
+	if (draft.exists && !draft.owned)
+		text += "Another admin owns the draft.\v\v";
+	else
+	{
+		text += FormatBuffer("Corners marked: %d/2\v", fill.marks);
+		text += fill.building ? "Building preview...\v\v" : "\v";
+		slots |= 1;
+		if (fill.marks > 0)
+			slots |= 1 << 4;
+		if (fill.marks == 2 && !fill.building)
+			slots |= 1 << 1;
+		if (fill.preview)
+			slots |= 1 << 2;
+		if (fill.hasEdits)
+			slots |= 1 << 3;
+	}
+	for (int i = 0; i < ARRAYSIZE_HLSDK(waypointFillActions); ++i)
+	{
+		if (slots & (1 << i))
+			text += FormatBuffer("%d. %s\v", i + 1, waypointFillActions[i].label);
+	}
+	text += "\v0. Back";
+	DisplayWaypointMenu(ent, client, WaypointMenuScreen::WaypointFill, text, slots);
+}
+
+static void RunWaypointFillAction(edict_t* ent, WaypointFillAction action)
+{
+	const bool success = g_waypoint->PerformFillAction(ent, action);
+	const int index = IsValidPlayer(ent) ? ENTINDEX(ent) - 1 : -1;
+	if (index < 0 || index >= ARRAYSIZE_HLSDK(g_clients))
+		return;
+	Clients& client = g_clients[index];
+	if (client.menu != &client.waypointMenu || client.waypointMenuScreen != WaypointMenuScreen::WaypointFill)
+		return;
+	if (!success || client.keepWaypointMenuOpen || action == WaypointFillAction::Mark || action == WaypointFillAction::Seed)
+		ShowWaypointFillMenu(ent, client);
+	else
+		DisplayMenuToClient(ent, nullptr);
+}
+
+static void RunWaypointRouteAction(edict_t* ent, WaypointRouteAction action)
+{
+	const bool success = g_waypoint->PerformRouteAction(ent, action);
+	const int index = IsValidPlayer(ent) ? ENTINDEX(ent) - 1 : -1;
+	if (index < 0 || index >= ARRAYSIZE_HLSDK(g_clients))
+		return;
+	Clients& client = g_clients[index];
+	if (client.menu != &client.waypointMenu || client.waypointMenuScreen != WaypointMenuScreen::RouteRecorder)
+		return;
+	if (!success || client.keepWaypointMenuOpen || action == WaypointRouteAction::Finish)
+		ShowWaypointRouteMenu(ent, client);
+	else
+		DisplayMenuToClient(ent, nullptr);
+}
+
+static void ShowWaypointDraftMenu(edict_t* ent, Clients& client, WaypointMenuScreen screen = WaypointMenuScreen::Draft)
+{
+	const auto draft = g_waypoint->GetDraftStatus(ent);
+	int slots = WaypointMenuBack;
+	String text = draft.owned && screen == WaypointMenuScreen::DraftArea ?
+		"\\yWaypoint Area Selection\\w\v" : "\\yWaypoint Draft\\w\v";
+	if (!draft.owned)
+	{
+		screen = WaypointMenuScreen::Draft;
+		text += draft.exists ? "Another admin owns the draft.\v\v" : "No draft.\v\v";
+		if (!draft.exists)
+			slots |= 1;
+	}
+	else
+	{
+		text += FormatBuffer("New waypoints: %d\v", draft.placements);
+		text += draft.marked >= 0 ? FormatBuffer("Marked: #%d\v\v", draft.marked) : "No marked waypoint.\v\v";
+		if (screen == WaypointMenuScreen::DraftLinks)
+		{
+			slots |= 1 << 8;
+			if (draft.marked >= 0)
+				slots |= 0xff;
+		}
+		else if (screen == WaypointMenuScreen::DraftReview)
+			slots |= 0x03;
+		else if (screen == WaypointMenuScreen::DraftTools)
+		{
+			text += FormatBuffer("Selected waypoints: %d\v\v", draft.selected);
+			slots |= 1 | (1 << 6);
+			if (draft.selected > 0)
+				slots |= (1 << 1) | (1 << 4) | (1 << 5);
+			if (draft.marked >= 0)
+				slots |= (1 << 2) | (1 << 3);
+		}
+		else if (screen == WaypointMenuScreen::DraftArea)
+		{
+			text += FormatBuffer("Corners: %d/2   Selected: %d\v\v", draft.areaMarks, draft.selected);
+			slots |= 1;
+			if (draft.areaMarks > 0)
+				slots |= 1 << 4;
+			if (draft.areaMarks == 2)
+				slots |= 0x02e;
+		}
+		else if (screen == WaypointMenuScreen::DraftRoutes)
+		{
+			text += draft.routeEnd >= 0 ? FormatBuffer("Route end: #%d\v\v", draft.routeEnd) : "No marked route end.\v\v";
+			slots |= draft.marked >= 0 ? 0x07 : 0x03;
+		}
+		else
+		{
+			slots |= (1 << 1) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8);
+			if (draft.canUndo)
+				slots |= 1 << 2;
+			if (draft.canRedo)
+				slots |= 1 << 3;
+			if (draft.placements > 0)
+				slots |= 1 << 4;
+		}
+	}
+
+	for (const auto& item : waypointDraftActions)
+	{
+		if (item.screen == screen && item.key > 0 && (slots & (1 << (item.key - 1))))
+			text += FormatBuffer("%d. %s\v", item.key, item.label);
+	}
+	if (draft.owned && screen == WaypointMenuScreen::Draft)
+		text += "8. Edit marked waypoint and links\v9. Review and apply\v";
+	else if (draft.owned && screen == WaypointMenuScreen::DraftLinks)
+	{
+		if (draft.marked >= 0)
+			text += "8. Waypoint flags\v";
+		text += "9. Selection, snap, and bridge\v";
+	}
+	else if (draft.owned && screen == WaypointMenuScreen::DraftTools)
+	{
+		if (draft.selected > 0)
+			text += "5. Set flags on selection\v6. Clear flags on selection\v";
+		text += "7. Area selection\v";
+	}
+	else if (screen == WaypointMenuScreen::DraftArea && draft.areaMarks == 2)
+		text += "6. Preview first corner's floor\v";
+	text += "\v0. Back";
+	DisplayWaypointMenu(ent, client, screen, text, slots);
+}
+
+static void ShowWaypointDraftFlagsMenu(edict_t* ent, Clients& client, int page, WaypointMenuScreen screen);
+
+static bool IsDraftFlagScreen(WaypointMenuScreen screen)
+{
+	return screen == WaypointMenuScreen::DraftFlags || screen == WaypointMenuScreen::DraftSetFlags ||
+		screen == WaypointMenuScreen::DraftClearFlags;
+}
+
+static void RunWaypointDraftAction(edict_t* ent, WaypointDraftAction action, const char* target)
+{
+	const bool success = g_waypoint->PerformDraftAction(ent, action, target);
+	const int index = IsValidPlayer(ent) ? ENTINDEX(ent) - 1 : -1;
+	if (index < 0 || index >= ARRAYSIZE_HLSDK(g_clients))
+		return;
+
+	Clients& client = g_clients[index];
+	const auto screen = client.waypointMenuScreen;
+	if (client.menu != &client.waypointMenu || (screen != WaypointMenuScreen::Draft &&
+		screen != WaypointMenuScreen::DraftLinks && screen != WaypointMenuScreen::DraftReview &&
+		screen != WaypointMenuScreen::DraftTools && screen != WaypointMenuScreen::DraftRoutes &&
+		screen != WaypointMenuScreen::DraftArea && !IsDraftFlagScreen(screen)))
+		return;
+
+	if (!success || client.keepWaypointMenuOpen || action == WaypointDraftAction::Start ||
+		action == WaypointDraftAction::Mark || action == WaypointDraftAction::Validate ||
+		action == WaypointDraftAction::Select || action == WaypointDraftAction::MarkRouteEnd ||
+		action == WaypointDraftAction::PreviewRoutes || action == WaypointDraftAction::MarkAreaCorner ||
+		action == WaypointDraftAction::PreviewArea || action == WaypointDraftAction::ResetArea)
+	{
+		if (IsDraftFlagScreen(screen))
+			ShowWaypointDraftFlagsMenu(ent, client, client.waypointMenuPage, screen);
+		else
+			ShowWaypointDraftMenu(ent, client, screen);
+	}
+	else
+		DisplayMenuToClient(ent, nullptr);
+}
+
+static void ShowDiagnostics(edict_t* ent, Clients& client)
+{
+	DisplayWaypointMenu(ent, client, WaypointMenuScreen::Diagnostics,
+		"\\yNavigation diagnostics\\w\v1. Test marked route link\v2. Team routes and camps\v3. Dangerous jumps\v"
+		"4. Traffic heatmap\v5. Failed links\v6. Toggle spectator overlay\v7. Bot statistics\v8. Firing debugger\v\v0. Back",
+		WaypointMenuBack | 0x0ff);
+}
+
+static void ShowWaypointInspection(edict_t* ent, Clients& client)
+{
+	const String text = FormatBuffer("\\yWaypoint Inspection\\w\v"
+		"Active waypoints: %d\v\v"
+		"1. Graph status (console)\v"
+		"2. Flag counts (console)\v"
+		"3. Browse by flag\v"
+		"4. Nearest waypoint\v5. Navigation diagnostics\v\v0. Back", g_numWaypoints);
+	DisplayWaypointMenu(ent, client, WaypointMenuScreen::Inspection, text, WaypointMenuBack | 0x01f);
+}
+
+static void AddWaypointPageControls(String& text, int& slots, int page, int lastPage)
+{
+	if (page > 0)
+	{
+		slots |= 1 << 7;
+		text += "8. Previous page\v";
+	}
+	if (page < lastPage)
+	{
+		slots |= 1 << 8;
+		text += "9. Next page\v";
+	}
+	text += "\v0. Back";
+}
+
+static void ShowWaypointOptimizationMenu(edict_t* ent, Clients& client, int page = 0)
+{
+	const auto draft = g_waypoint->GetDraftStatus(ent);
+	const auto status = g_waypoint->GetOptimizationStatus(ent);
+	const int lastPage = cmax(0, (status.changes - 1) / WaypointOptimizationPageSize);
+	page = cclamp(page, 0, lastPage);
+	int slots = WaypointMenuBack | (1 << 5);
+	String text = "\\yWaypoint Optimizer\\w\v\v";
+	if (draft.exists && !draft.owned)
+		text += "Another admin owns the draft.\v";
+	else if (status.building)
+		text += "Building pruning preview...\v";
+	else
+	{
+		slots |= 1 | (1 << 4);
+		if (draft.selected > 0)
+			slots |= 1 << 6;
+	}
+	if (status.selectedOnly)
+		text += "Scope: Selection when preview started\v";
+	if (status.preview)
+	{
+		text += FormatBuffer("%d findings, %d removals\vMax detour +%.1f units  Page %d/%d\v", status.changes,
+			status.removals, status.maxDetour, page + 1, lastPage + 1);
+		const int start = page * WaypointOptimizationPageSize;
+		for (int i = start; i < cmin(start + WaypointOptimizationPageSize, status.changes); ++i)
+		{
+			WaypointOptimizationChange change{};
+			if (!g_waypoint->GetOptimizationChange(ent, i, change))
+				continue;
+			switch (change.kind)
+			{
+			case WaypointOptimizationChangeKind::Remove:
+				text += FormatBuffer("#%d -> keep #%d (+%.1f)\v", change.index, change.target, change.value);
+				break;
+			case WaypointOptimizationChangeKind::Radius:
+				text += FormatBuffer("#%d radius %d -> %.0f\v", change.index, change.target, change.value);
+				break;
+			case WaypointOptimizationChangeKind::BlockedLink:
+				text += FormatBuffer("Check link #%d -> #%d\v", change.index, change.target);
+				break;
+			case WaypointOptimizationChangeKind::MissingReverse:
+				text += FormatBuffer("Reverse missing #%d -> #%d\v", change.index, change.target);
+				break;
+			}
+		}
+		slots |= 1 << 1;
+		if (status.hasEdits)
+			slots |= 1 << 2;
+	}
+	if (status.building || status.preview)
+		slots |= 1 << 3;
+	for (int i = 0; i < ARRAYSIZE_HLSDK(waypointOptimizationActions); ++i)
+	{
+		if (slots & (1 << i))
+			text += FormatBuffer("%d. %s\v", i + 1, waypointOptimizationActions[i].label);
+	}
+	if (slots & (1 << 4))
+		text += "5. Choose optimizer pass\v";
+	text += FormatBuffer("6. Adaptive analyzer spacing [%s]\v", ebot_analyze_optimize_spacing.GetBool() ? "on" : "off");
+	if (slots & (1 << 6))
+		text += "7. Optimize selected waypoints\v";
+	AddWaypointPageControls(text, slots, page, lastPage);
+	DisplayWaypointMenu(ent, client, WaypointMenuScreen::WaypointOptimizer, text, slots, page);
+}
+
+static void ShowWaypointOptimizerPasses(edict_t* ent, Clients& client, bool selectedOnly)
+{
+	String text = selectedOnly ? "\\yOptimize Selected Waypoints\\w\v\v" : "\\yOptimizer Passes\\w\v\v";
+	text +=
+		"1. Open ground\v2. Straight corridors\v3. Near-duplicate waypoints\v"
+		"4. Clearance-based radius\v5. Walking link review\v6. Run all draft passes\v\v0. Back";
+	DisplayWaypointMenu(ent, client, selectedOnly ? WaypointMenuScreen::OptimizerSelectedPasses :
+		WaypointMenuScreen::OptimizerPasses, text, WaypointMenuBack | 0x03f);
+}
+
+static void RunWaypointOptimizationAction(edict_t* ent, WaypointOptimizationAction action, const char* page)
+{
+	const bool success = g_waypoint->PerformOptimizationAction(ent, action, page);
+	const int index = FNullEnt(ent) ? -1 : ENTINDEX(ent) - 1;
+	if (index < 0 || index >= ARRAYSIZE_HLSDK(g_clients))
+		return;
+	Clients& client = g_clients[index];
+	if (client.menu != &client.waypointMenu || client.waypointMenuScreen != WaypointMenuScreen::WaypointOptimizer)
+		return;
+	const bool buildsPreview = action == WaypointOptimizationAction::Preview || action == WaypointOptimizationAction::PreviewSelected;
+	if (!success || client.keepWaypointMenuOpen || buildsPreview ||
+		action == WaypointOptimizationAction::Show || action == WaypointOptimizationAction::Spacing)
+		ShowWaypointOptimizationMenu(ent, client, buildsPreview ? 0 : client.waypointMenuPage);
+	else
+		DisplayMenuToClient(ent, nullptr);
+}
+
+static int GetDraftFlagFilters(int* filters)
+{
+	int count = 0;
+	for (int filter = 2; filter < g_waypoint->GetFlagFilterCount(); ++filter)
+		if (g_waypoint->IsDraftFlagEditable(filter))
+			filters[count++] = filter;
+	return count;
+}
+
+static void ShowWaypointDraftFlagsMenu(edict_t* ent, Clients& client, int page, WaypointMenuScreen screen)
+{
+	const auto draft = g_waypoint->GetDraftStatus(ent);
+	const bool single = screen == WaypointMenuScreen::DraftFlags;
+	if (!draft.owned || (single ? draft.marked < 0 : draft.selected == 0))
+	{
+		ShowWaypointDraftMenu(ent, client, single ? WaypointMenuScreen::DraftLinks : WaypointMenuScreen::DraftTools);
+		return;
+	}
+
+	int filters[32]; // One filter per flag bit.
+	const int count = GetDraftFlagFilters(filters);
+	const int lastPage = (count - 1) / WaypointMenuPageSize;
+	page = cmin(cmax(0, page), lastPage);
+	const int start = page * WaypointMenuPageSize;
+	int slots = WaypointMenuBack;
+	String text = single ? FormatBuffer("\\yEdit Flags for #%d\\w\v", draft.marked) :
+		FormatBuffer("\\y%s Flags on %d Waypoints\\w\v", screen == WaypointMenuScreen::DraftSetFlags ? "Set" : "Clear", draft.selected);
+	text += FormatBuffer("Page %d/%d\v\v", page + 1, lastPage + 1);
+	for (int row = 0; row < WaypointMenuPageSize && start + row < count; ++row)
+	{
+		const int filter = filters[start + row];
+		slots |= 1 << row;
+		if (single)
+			text += FormatBuffer("%d. %s [%s]\v", row + 1, g_waypoint->GetFlagFilterName(filter),
+				g_waypoint->MatchesFlagFilter(draft.markedFlags, filter) ? "on" : "off");
+		else
+			text += FormatBuffer("%d. %s\v", row + 1, g_waypoint->GetFlagFilterName(filter));
+	}
+	AddWaypointPageControls(text, slots, page, lastPage);
+	DisplayWaypointMenu(ent, client, screen, text, slots, page);
+}
+
+static void ShowWaypointFlagMenu(edict_t* ent, Clients& client, int page)
+{
+	const int filterCount = g_waypoint->GetFlagFilterCount();
+	const int lastPage = (filterCount - 1) / WaypointMenuPageSize;
+	page = cmin(cmax(0, page), lastPage);
+	const int first = page * WaypointMenuPageSize;
+	const int rows = cmin(WaypointMenuPageSize, filterCount - first);
+	int counts[WaypointMenuPageSize]{};
+	for (int index = 0; index < g_numWaypoints; ++index)
+	{
+		const Path* path = g_waypoint->GetActivePath(index);
+		if (path == nullptr)
+			continue;
+		for (int row = 0; row < rows; ++row)
+		{
+			if (g_waypoint->MatchesFlagFilter(path->flags, first + row))
+				++counts[row];
+		}
+	}
+
+	int slots = WaypointMenuBack;
+	String text = FormatBuffer("\\yBrowse by Flag\\w\vPage %d/%d\v\v", page + 1, lastPage + 1);
+	for (int row = 0; row < rows; ++row)
+	{
+		slots |= 1 << row;
+		text += FormatBuffer("%d. %s (%d)\v", row + 1, g_waypoint->GetFlagFilterName(first + row), counts[row]);
+	}
+	AddWaypointPageControls(text, slots, page, lastPage);
+	DisplayWaypointMenu(ent, client, WaypointMenuScreen::Flags, text, slots, page);
+}
+
+static void ShowWaypointList(edict_t* ent, Clients& client, WaypointMenuScreen screen, int page)
+{
+	const bool teleport = screen == WaypointMenuScreen::Teleport;
+	const int filter = teleport ? 0 : client.waypointMenuFlag;
+	int matches = 0;
+	for (int index = 0; index < g_numWaypoints; ++index)
+	{
+		const Path* path = g_waypoint->GetActivePath(index);
+		if (path != nullptr && g_waypoint->MatchesFlagFilter(path->flags, filter))
+			++matches;
+	}
+
+	const int lastPage = cmax(0, (matches - 1) / WaypointMenuPageSize);
+	page = cmin(cmax(0, page), lastPage);
+	int slots = WaypointMenuBack;
+	const char* title = teleport ? "Teleport to Waypoint" : "Inspect Waypoints";
+	String text = FormatBuffer("\\y%s\\w\v%s: %d  Page %d/%d\v\v",
+		title, g_waypoint->GetFlagFilterName(filter), matches, page + 1, lastPage + 1);
+	int skip = page * WaypointMenuPageSize;
+	int row = 0;
+	for (int index = 0; index < g_numWaypoints && row < WaypointMenuPageSize; ++index)
+	{
+		const Path* path = g_waypoint->GetActivePath(index);
+		if (path == nullptr || !g_waypoint->MatchesFlagFilter(path->flags, filter))
+			continue;
+		if (skip > 0)
+		{
+			--skip;
+			continue;
+		}
+		slots |= 1 << row;
+		client.waypointMenuResults[row] = index;
+		text += FormatBuffer("%d. #%d (%.5g %.5g %.5g)\v", row + 1, index,
+			path->origin.x, path->origin.y, path->origin.z);
+		++row;
+	}
+	if (row == 0)
+		text += "No matching waypoints.\v";
+	AddWaypointPageControls(text, slots, page, lastPage);
+	DisplayWaypointMenu(ent, client, screen, text, slots, page);
+}
+
+static void ShowWaypointDetails(edict_t* ent, Clients& client, int index)
+{
+	const Path* path = g_waypoint->GetActivePath(index);
+	if (path == nullptr)
+	{
+		ClientPrint(ent, print_withtag, "No active waypoint is available.");
+		DisplayMenuToClient(ent, &client.waypointMenu);
+		return;
+	}
+
+	char flags[320];
+	g_waypoint->FormatFlags(path->flags, flags, sizeof(flags));
+	String links;
+	for (const int destination : path->index)
+	{
+		if (g_waypoint->GetActivePath(destination) != nullptr)
+			links += FormatBuffer(" #%d", destination);
+	}
+
+	String text = FormatBuffer("\\yWaypoint #%d\\w\v"
+		"Origin: %.5g %.5g %.5g\v"
+		"Flags: %s\v"
+		"Outgoing links:%s\v\v"
+		"1. Show direction\v2. Teleport here\v\v0. Back",
+		index, path->origin.x, path->origin.y, path->origin.z,
+		flags, links.IsEmpty() ? " none" : links.GetBuffer());
+	client.inspectedWaypoint = index;
+	DisplayWaypointMenu(ent, client, WaypointMenuScreen::Details, text,
+		WaypointMenuBack | 0x003, client.waypointMenuPage);
+}
+
+static void BackFromWaypointDetails(edict_t* ent, Clients& client)
+{
+	if (client.waypointDetailsBack == WaypointMenuScreen::Results)
+		ShowWaypointList(ent, client, WaypointMenuScreen::Results, client.waypointMenuPage);
+	else
+		ShowWaypointInspection(ent, client);
+}
+
+static void SelectWaypointMenu(edict_t* ent, Clients& client, const char* input)
+{
+	char* end = nullptr;
+	const long selection = strtol(input, &end, 10);
+	if (end == input || *end != '\0' || selection < 1 || selection > 10 ||
+		!(client.waypointMenu.validSlots & (1 << (selection - 1))))
+		return;
+
+	const auto screen = client.waypointMenuScreen;
+	const int page = client.waypointMenuPage;
+	switch (screen)
+	{
+	case WaypointMenuScreen::Main:
+		switch (selection)
+		{
+		case 1: ShowWaypointList(ent, client, WaypointMenuScreen::Teleport, 0); break;
+		case 2:
+			client.keepWaypointMenuOpen = !client.keepWaypointMenuOpen;
+			ShowWaypointMenu(ent, client);
+			break;
+		case 3:
+			if (!IsDedicatedServer() && ent == g_hostEntity)
+				DisplayMenuToClient(ent, &g_menus[g_sgdWaypoint ? 21 : 9]);
+			break;
+		case 4: ShowWaypointInspection(ent, client); break;
+		case 5: ShowWaypointDraftMenu(ent, client); break;
+		case 6: ShowWaypointRouteMenu(ent, client); break;
+		case 7: ShowWaypointFillMenu(ent, client); break;
+		case 8: ShowWaypointOptimizationMenu(ent, client); break;
+		case 9: ShowWaypointDraftMenu(ent, client, WaypointMenuScreen::DraftRoutes); break;
+		case 10: DisplayMenuToClient(ent, &g_menus[1]); break;
+		}
+		return;
+
+	case WaypointMenuScreen::RouteRecorder:
+		if (selection == 10)
+			ShowWaypointMenu(ent, client);
+		else if (selection <= ARRAYSIZE_HLSDK(waypointRouteActions))
+			RunWaypointRouteAction(ent, waypointRouteActions[selection - 1].action);
+		return;
+
+	case WaypointMenuScreen::WaypointFill:
+		if (selection == 10)
+			ShowWaypointMenu(ent, client);
+		else if (selection <= ARRAYSIZE_HLSDK(waypointFillActions))
+			RunWaypointFillAction(ent, waypointFillActions[selection - 1].action);
+		return;
+
+	case WaypointMenuScreen::WaypointOptimizer:
+		if (selection == 10)
+			ShowWaypointMenu(ent, client);
+		else if (selection == 8 || selection == 9)
+			ShowWaypointOptimizationMenu(ent, client, page + (selection == 8 ? -1 : 1));
+		else if (selection == 5 || selection == 7)
+			ShowWaypointOptimizerPasses(ent, client, selection == 7);
+		else if (selection == 6)
+			RunWaypointOptimizationAction(ent, WaypointOptimizationAction::Spacing);
+		else if (selection <= ARRAYSIZE_HLSDK(waypointOptimizationActions))
+		{
+			char pageArgument[16];
+			snprintf(pageArgument, sizeof(pageArgument), "%d", page + 1);
+			const auto action = waypointOptimizationActions[selection - 1].action;
+			RunWaypointOptimizationAction(ent, action, action == WaypointOptimizationAction::Show ? pageArgument : nullptr);
+		}
+		return;
+
+	case WaypointMenuScreen::OptimizerPasses:
+	case WaypointMenuScreen::OptimizerSelectedPasses:
+		if (selection != 10)
+		{
+			const auto pass = static_cast<WaypointOptimizationPass>(selection - 1);
+			const auto action = screen == WaypointMenuScreen::OptimizerSelectedPasses ?
+				WaypointOptimizationAction::PreviewSelected : WaypointOptimizationAction::Preview;
+			g_waypoint->PerformOptimizationAction(ent, action, Waypoint::GetOptimizationPassName(pass));
+		}
+		ShowWaypointOptimizationMenu(ent, client);
+		return;
+
+	case WaypointMenuScreen::Diagnostics:
+	{
+		const char* actions[] = {"test", "teams", "jumps", "heat", "failures", "watch", "stats", "fire"};
+		if (selection == 10)
+			ShowWaypointInspection(ent, client);
+		else if (selection >= 1 && selection <= ARRAYSIZE_HLSDK(actions))
+		{
+			NavigationCommand(ent, actions[selection - 1]);
+			DisplayMenuToClient(ent, client.keepWaypointMenuOpen ? &client.waypointMenu : nullptr);
+		}
+		return;
+	}
+	case WaypointMenuScreen::Inspection:
+		switch (selection)
+		{
+		case 5: ShowDiagnostics(ent, client); break;
+		case 1:
+			g_waypoint->PrintStatus(ent);
+			DisplayMenuToClient(ent, client.keepWaypointMenuOpen ? &client.waypointMenu : nullptr);
+			break;
+		case 2:
+			g_waypoint->PrintFlagCounts(ent);
+			DisplayMenuToClient(ent, client.keepWaypointMenuOpen ? &client.waypointMenu : nullptr);
+			break;
+		case 3: ShowWaypointFlagMenu(ent, client, 0); break;
+		case 4:
+			client.waypointDetailsBack = WaypointMenuScreen::Inspection;
+			ShowWaypointDetails(ent, client, g_waypoint->FindNearestInCircle(GetEntityOrigin(ent)));
+			break;
+		case 10: ShowWaypointMenu(ent, client); break;
+		}
+		return;
+
+	case WaypointMenuScreen::Draft:
+	case WaypointMenuScreen::DraftLinks:
+	case WaypointMenuScreen::DraftReview:
+	case WaypointMenuScreen::DraftTools:
+	case WaypointMenuScreen::DraftRoutes:
+	case WaypointMenuScreen::DraftArea:
+		if (selection == 10)
+		{
+			if (screen == WaypointMenuScreen::Draft || screen == WaypointMenuScreen::DraftRoutes)
+				ShowWaypointMenu(ent, client);
+			else if (screen == WaypointMenuScreen::DraftTools)
+				ShowWaypointDraftMenu(ent, client, WaypointMenuScreen::DraftLinks);
+			else if (screen == WaypointMenuScreen::DraftArea)
+				ShowWaypointDraftMenu(ent, client, WaypointMenuScreen::DraftTools);
+			else
+				ShowWaypointDraftMenu(ent, client);
+		}
+		else if (screen == WaypointMenuScreen::Draft && (selection == 8 || selection == 9))
+			ShowWaypointDraftMenu(ent, client, selection == 8 ? WaypointMenuScreen::DraftLinks : WaypointMenuScreen::DraftReview);
+		else if (screen == WaypointMenuScreen::DraftLinks && selection == 8)
+			ShowWaypointDraftFlagsMenu(ent, client, 0, WaypointMenuScreen::DraftFlags);
+		else if (screen == WaypointMenuScreen::DraftLinks && selection == 9)
+			ShowWaypointDraftMenu(ent, client, WaypointMenuScreen::DraftTools);
+		else if (screen == WaypointMenuScreen::DraftTools && (selection == 5 || selection == 6))
+			ShowWaypointDraftFlagsMenu(ent, client, 0,
+				selection == 5 ? WaypointMenuScreen::DraftSetFlags : WaypointMenuScreen::DraftClearFlags);
+		else if (screen == WaypointMenuScreen::DraftTools && selection == 7)
+			ShowWaypointDraftMenu(ent, client, WaypointMenuScreen::DraftArea);
+		else if (screen == WaypointMenuScreen::DraftArea && selection == 6)
+			RunWaypointDraftAction(ent, WaypointDraftAction::PreviewArea, "floor");
+		else
+		{
+			for (const auto& item : waypointDraftActions)
+				if (item.screen == screen && item.key == selection)
+					RunWaypointDraftAction(ent, item.action);
+		}
+		return;
+
+	case WaypointMenuScreen::DraftFlags:
+	case WaypointMenuScreen::DraftSetFlags:
+	case WaypointMenuScreen::DraftClearFlags:
+		if (selection == 10)
+			ShowWaypointDraftMenu(ent, client, screen == WaypointMenuScreen::DraftFlags ?
+				WaypointMenuScreen::DraftLinks : WaypointMenuScreen::DraftTools);
+		else if (selection == 8 || selection == 9)
+			ShowWaypointDraftFlagsMenu(ent, client, page + (selection == 9 ? 1 : -1), screen);
+		else
+		{
+			int filters[32];
+			const int count = GetDraftFlagFilters(filters);
+			const int row = page * WaypointMenuPageSize + static_cast<int>(selection) - 1;
+			if (row >= 0 && row < count)
+			{
+				const auto action = screen == WaypointMenuScreen::DraftFlags ? WaypointDraftAction::ToggleFlag :
+					screen == WaypointMenuScreen::DraftSetFlags ? WaypointDraftAction::SetSelectedFlag : WaypointDraftAction::ClearSelectedFlag;
+				RunWaypointDraftAction(ent, action, g_waypoint->GetFlagFilterName(filters[row]));
+			}
+		}
+		return;
+
+	case WaypointMenuScreen::Flags:
+		if (selection == 10)
+			ShowWaypointInspection(ent, client);
+		else if (selection == 8 || selection == 9)
+			ShowWaypointFlagMenu(ent, client, page + (selection == 9 ? 1 : -1));
+		else
+		{
+			client.waypointMenuFlag = page * WaypointMenuPageSize + static_cast<int>(selection) - 1;
+			ShowWaypointList(ent, client, WaypointMenuScreen::Results, 0);
+		}
+		return;
+
+	case WaypointMenuScreen::Details:
+		if (selection == 10)
+		{
+			BackFromWaypointDetails(ent, client);
+			return;
+		}
+		if (client.waypointMenuRevision != g_waypoint->GetActiveGraphRevision())
+		{
+			ClientPrint(ent, print_withtag, "Waypoints changed. Choose a waypoint again.");
+			BackFromWaypointDetails(ent, client);
+			return;
+		}
+		if (selection == 1)
+			g_waypoint->ShowDirectionToWaypoint(ent, client.inspectedWaypoint);
+		else
+			g_waypoint->TeleportToWaypoint(ent, client.inspectedWaypoint);
+		DisplayMenuToClient(ent, client.keepWaypointMenuOpen ? &client.waypointMenu : nullptr);
+		return;
+
+	case WaypointMenuScreen::Teleport:
+	case WaypointMenuScreen::Results:
+		break;
+	}
+
+	if (selection == 10)
+	{
+		if (screen == WaypointMenuScreen::Teleport)
+			ShowWaypointMenu(ent, client);
+		else
+			ShowWaypointFlagMenu(ent, client, client.waypointMenuFlag / WaypointMenuPageSize);
+		return;
+	}
+	if (selection == 8 || selection == 9)
+	{
+		ShowWaypointList(ent, client, screen, page + (selection == 9 ? 1 : -1));
+		return;
+	}
+	if (client.waypointMenuRevision != g_waypoint->GetActiveGraphRevision())
+	{
+		ClientPrint(ent, print_withtag, "Waypoints changed. Choose a waypoint again.");
+		ShowWaypointList(ent, client, screen, page);
+		return;
+	}
+
+	const int index = client.waypointMenuResults[selection - 1];
+	if (screen == WaypointMenuScreen::Teleport)
+	{
+		g_waypoint->TeleportToWaypoint(ent, index);
+		DisplayMenuToClient(ent, client.keepWaypointMenuOpen ? &client.waypointMenu : nullptr);
+	}
+	else
+	{
+		client.waypointDetailsBack = WaypointMenuScreen::Results;
+		ShowWaypointDetails(ent, client, index);
+	}
+}
 void ClientCommand(edict_t* ent)
 {
 	// this function is called whenever the client whose player entity is ent issues a client
@@ -1427,10 +2456,20 @@ void ClientCommand(edict_t* ent)
 		{
 			Clients* client = &g_clients[clientIndex];
 			int selection = catoi(arg1);
+			MenuText* repeatWaypointMenu = client->keepWaypointMenuOpen ? client->menu : nullptr;
 
-			if (client->menu == &g_menus[12])
+			if (client->menu == &client->waypointMenu)
 			{
-				DisplayMenuToClient(ent, nullptr); // reset menu display
+				SelectWaypointMenu(ent, *client, arg1);
+				if (g_isMetamod)
+					RETURN_META(MRES_SUPERCEDE);
+
+				return;
+			}
+			else if (client->menu == &g_menus[12])
+			{
+				if (selection >= 1 && selection <= 9)
+					DisplayMenuToClient(ent, repeatWaypointMenu);
 
 				switch (selection)
 				{
@@ -1463,10 +2502,8 @@ void ClientCommand(edict_t* ent)
 			}
 			else if (client->menu == &g_menus[13]) // set waypoint flag
 			{
-				if (g_sgdWaypoint)
-					DisplayMenuToClient(ent, &g_menus[13]);
-				else
-					DisplayMenuToClient(ent, nullptr);
+				if (selection >= 1 && selection <= 7)
+					DisplayMenuToClient(ent, repeatWaypointMenu);
 
 				switch (selection)
 				{
@@ -1518,10 +2555,8 @@ void ClientCommand(edict_t* ent)
 			}
 			else if (client->menu == &g_menus[26]) // set waypoint flag 2
 			{
-				if (g_sgdWaypoint)
-					DisplayMenuToClient(ent, &g_menus[26]);
-				else
-					DisplayMenuToClient(ent, nullptr);
+				if (selection >= 1 && selection <= 7)
+					DisplayMenuToClient(ent, repeatWaypointMenu);
 
 				switch (selection)
 				{
@@ -1573,10 +2608,8 @@ void ClientCommand(edict_t* ent)
 			}
 			else if (client->menu == &g_menus[27]) // set waypoint flag 3
 			{
-				if (g_sgdWaypoint)
-					DisplayMenuToClient(ent, &g_menus[27]);
-				else
-					DisplayMenuToClient(ent, nullptr);
+				if (selection >= 1 && selection <= 4)
+					DisplayMenuToClient(ent, repeatWaypointMenu);
 
 				switch (selection)
 				{
@@ -1616,7 +2649,7 @@ void ClientCommand(edict_t* ent)
 			}
 			else if (client->menu == &g_menus[9])
 			{
-				DisplayMenuToClient(ent, nullptr); // reset menu display
+				MenuText* nextMenu = repeatWaypointMenu;
 
 				switch (selection)
 				{
@@ -1634,7 +2667,7 @@ void ClientCommand(edict_t* ent)
 
 				case 3:
 					g_waypointOn = true;
-					DisplayMenuToClient(ent, &g_menus[20]);
+					nextMenu = &g_menus[20];
 					break;
 
 				case 4:
@@ -1644,7 +2677,7 @@ void ClientCommand(edict_t* ent)
 
 				case 5:
 					g_waypointOn = true;
-					DisplayMenuToClient(ent, &g_menus[12]);
+					nextMenu = &g_menus[12];
 					break;
 
 				case 6:
@@ -1654,22 +2687,23 @@ void ClientCommand(edict_t* ent)
 
 				case 7:
 					g_waypointOn = true;
-					DisplayMenuToClient(ent, &g_menus[19]);
+					nextMenu = &g_menus[19];
 					break;
 
 				case 8:
 					g_waypointOn = true;
-					DisplayMenuToClient(ent, &g_menus[11]);
+					nextMenu = &g_menus[11];
 					break;
 
 				case 9:
-					DisplayMenuToClient(ent, &g_menus[10]);
+					nextMenu = &g_menus[10];
 					break;
 
 				case 10:
-					DisplayMenuToClient(ent, nullptr);
+					nextMenu = nullptr;
 					break;
 				}
+				DisplayMenuToClient(ent, nextMenu);
 				if (g_isMetamod)
 					RETURN_META(MRES_SUPERCEDE);
 
@@ -1677,7 +2711,7 @@ void ClientCommand(edict_t* ent)
 			}
 			else if (client->menu == &g_menus[10])
 			{
-				DisplayMenuToClient(ent, nullptr); // reset menu display
+				MenuText* nextMenu = repeatWaypointMenu;
 
 				switch (selection)
 				{
@@ -1741,7 +2775,7 @@ void ClientCommand(edict_t* ent)
 
 				case 3:
 					g_waypointOn = true;
-					DisplayMenuToClient(ent, &g_menus[13]);
+					nextMenu = &g_menus[13];
 					break;
 
 				case 4:
@@ -1771,9 +2805,14 @@ void ClientCommand(edict_t* ent)
 					break;
 
 				case 9:
-					DisplayMenuToClient(ent, &g_menus[9]);
+					nextMenu = &g_menus[9];
+					break;
+
+				case 10:
+					nextMenu = nullptr;
 					break;
 				}
+				DisplayMenuToClient(ent, nextMenu);
 				if (g_isMetamod)
 					RETURN_META(MRES_SUPERCEDE);
 
@@ -1781,23 +2820,37 @@ void ClientCommand(edict_t* ent)
 			}
 			else if (client->menu == &g_menus[11])
 			{
-				DisplayMenuToClient(ent, nullptr); // reset menu display
-
-				if (g_sgdWaypoint)
-					DisplayMenuToClient(ent, &g_menus[21]);
-				else
-					DisplayMenuToClient(ent, nullptr);
-
-				g_waypointOn = true;  // turn waypoints on in case
-
 				const int radiusValue[] = { 0, 8, 16, 32, 48, 64, 80, 96, 128 };
 
 				if ((selection >= 1) && (selection <= 9))
+				{
+					g_waypointOn = true;
 					g_waypoint->SetRadius(radiusValue[selection - 1]);
+					DisplayMenuToClient(ent, repeatWaypointMenu);
+				}
+				else if (selection == 10)
+					DisplayMenuToClient(ent, nullptr);
 
 				if (g_isMetamod)
 					RETURN_META(MRES_SUPERCEDE);
 
+				return;
+			}
+			else if (client->menu == &profileScopeMenu || client->menu == &profileChoiceMenu)
+			{
+				const bool scope = client->menu == &profileScopeMenu;
+				DisplayMenuToClient(ent, nullptr);
+				if (scope && selection >= 1 && selection <= 3)
+				{
+					client->profileScope = -selection;
+					DisplayMenuToClient(ent, &profileChoiceMenu);
+				}
+				else if (selection == 10)
+					DisplayMenuToClient(ent, scope ? &g_menus[0] : &profileScopeMenu);
+				else if (!scope && selection >= 1 && selection <= 6)
+					ApplyProfileCommand(ent, client->profileScope, selection - 1);
+				if (g_isMetamod)
+					RETURN_META(MRES_SUPERCEDE);
 				return;
 			}
 			else if (client->menu == &g_menus[0])
@@ -1822,6 +2875,9 @@ void ClientCommand(edict_t* ent)
 
 				case 4:
 					g_botManager->KillAll();
+					break;
+				case 5:
+					DisplayMenuToClient(ent, &profileScopeMenu);
 					break;
 
 				case 10:
@@ -1882,10 +2938,7 @@ void ClientCommand(edict_t* ent)
 					break;
 
 				case 2:
-					if (IsDedicatedServer() || FNullEnt(g_hostEntity))
-						ClientPrint(ent, print_console, "Use ebot wp status, counts, or search on a dedicated server");
-					else
-						DisplayMenuToClient(ent, &g_menus[9]);
+					ShowWaypointMenu(ent, *client);
 					break;
 
 				case 3:
@@ -1918,14 +2971,15 @@ void ClientCommand(edict_t* ent)
 			else if (client->menu == &g_menus[18])
 			{
 				DisplayMenuToClient(ent, nullptr); // reset menu display
-				Bot* bot = nullptr;
+				void* nearest = nullptr;
 
 				switch (selection)
 				{
 				case 1:
 				case 2:
-					if (FindNearestPlayer(reinterpret_cast <void**> (&bot), client->ent, 4096.0, true, true, true))
+					if (FindNearestPlayer(&nearest, client->ent, 4096.0, true, true, true))
 					{
+						Bot* bot = static_cast<Bot*>(nearest);
 						if (!(bot->pev->weapons & (1 << WEAPON_C4)) && !bot->HasHostage() && (bot->GetCurrentTaskID() != TASK_PLANTBOMB) && (bot->GetCurrentTaskID() != TASK_DEFUSEBOMB))
 						{
 							if (selection == 1)
@@ -1947,8 +3001,8 @@ void ClientCommand(edict_t* ent)
 
 				case 3:
 				case 4:
-					if (FindNearestPlayer(reinterpret_cast <void**> (&bot), ent, 300.0, true, true, true))
-						bot->DiscardWeaponForUser(ent, selection == 4 ? false : true);
+					if (FindNearestPlayer(&nearest, ent, 300.0, true, true, true))
+						static_cast<Bot*>(nearest)->DiscardWeaponForUser(ent, selection == 3);
 					break;
 
 				case 10:
@@ -1963,17 +3017,19 @@ void ClientCommand(edict_t* ent)
 			}
 			else if (client->menu == &g_menus[19])
 			{
-				DisplayMenuToClient(ent, nullptr); // reset menu display
-
 				const float autoDistanceValue[] = { 0.0f, 100.0f, 130.0f, 160.0f, 190.0f, 220.0f, 250.0f };
 
 				if (selection >= 1 && selection <= 7)
+				{
 					g_autoPathDistance = autoDistanceValue[selection - 1];
-
-				if (g_autoPathDistance == 0)
-					CenterPrint("AutoPath disabled");
-				else
-					CenterPrint("AutoPath maximum distance set to %f", g_autoPathDistance);
+					if (g_autoPathDistance == 0)
+						CenterPrint("AutoPath disabled");
+					else
+						CenterPrint("AutoPath maximum distance set to %f", g_autoPathDistance);
+					DisplayMenuToClient(ent, repeatWaypointMenu);
+				}
+				else if (selection == 10)
+					DisplayMenuToClient(ent, nullptr);
 
 				if (g_isMetamod)
 					RETURN_META(MRES_SUPERCEDE);
@@ -1982,13 +3038,6 @@ void ClientCommand(edict_t* ent)
 			}
 			else if (client->menu == &g_menus[20])
 			{
-				//DisplayMenuToClient (ent, nullptr); // reset menu display
-
-				if (g_sgdWaypoint)
-					DisplayMenuToClient(ent, &g_menus[21]);
-				else
-					DisplayMenuToClient(ent, nullptr);
-
 				switch (selection)
 				{
 				case 1:
@@ -2020,6 +3069,9 @@ void ClientCommand(edict_t* ent)
 					break;
 				}
 
+				if (selection >= 1 && selection <= 6)
+					DisplayMenuToClient(ent, repeatWaypointMenu);
+
 				if (g_isMetamod)
 					RETURN_META(MRES_SUPERCEDE);
 
@@ -2027,37 +3079,34 @@ void ClientCommand(edict_t* ent)
 			}
 			else if (client->menu == &g_menus[21])
 			{
-				DisplayMenuToClient(ent, nullptr);
+				MenuText* nextMenu = repeatWaypointMenu;
 				switch (selection)
 				{
 				case 1:
-					DisplayMenuToClient(ent, &g_menus[22]);  // Add Waypoint
+					nextMenu = &g_menus[22];
 					break;
 
 				case 2:
-					DisplayMenuToClient(ent, &g_menus[13]); //Set Waypoint Flag
+					nextMenu = &g_menus[13];
 					break;
 
 				case 3:
-					DisplayMenuToClient(ent, &g_menus[20]); // Create Path
+					nextMenu = &g_menus[20];
 					break;
 
 				case 4:
-					DisplayMenuToClient(ent, &g_menus[11]); // Set Waypoint Radius
+					nextMenu = &g_menus[11];
 					break;
 
 				case 5:
-					DisplayMenuToClient(ent, &g_menus[21]);
-					g_waypoint->TeleportWaypoint(); // Teleport to Waypoint
+					g_waypoint->TeleportWaypoint();
 					break;
 
 				case 6:
-					DisplayMenuToClient(ent, &g_menus[21]);
-					g_waypoint->Delete(); // Delete Waypoint 
+					g_waypoint->Delete();
 					break;
 
 				case 7:
-					DisplayMenuToClient(ent, &g_menus[21]);
 					g_sautoWaypoint = g_sautoWaypoint ? false : true; // Auto Put Waypoint Mode
 					g_waypoint->SetLearnJumpWaypoint(g_sautoWaypoint ? 1 : 0);
 					ChartPrint("[SgdWP] Auto Put Waypoint Mode: %s", (g_sautoWaypoint ? "On" : "Off"));
@@ -2065,14 +3114,18 @@ void ClientCommand(edict_t* ent)
 
 				case 9:
 					g_waypoint->SgdWp_Set("save");
-					if (g_sgdWaypoint)
-						DisplayMenuToClient(ent, &g_menus[26]);
+					nextMenu = g_sgdWaypoint && repeatWaypointMenu ? &g_menus[26] : nullptr;
 					break;
 
 				case 10:
-					DisplayMenuToClient(ent, nullptr);
+					nextMenu = nullptr;
 					break;
 				}
+
+				if (selection == 8)
+					ShowWaypointMenu(ent, *client);
+				else
+					DisplayMenuToClient(ent, nextMenu);
 
 				if (g_isMetamod)
 					RETURN_META(MRES_SUPERCEDE);
@@ -2081,7 +3134,7 @@ void ClientCommand(edict_t* ent)
 			}
 			else if (client->menu == &g_menus[22])
 			{
-				DisplayMenuToClient(ent, &g_menus[22]);
+				MenuText* nextMenu = repeatWaypointMenu;
 
 				switch (selection)
 				{
@@ -2111,7 +3164,7 @@ void ClientCommand(edict_t* ent)
 					g_waypoint->Add(5);
 					g_waypoint->Add(6);
 					g_waypoint->SetRadius(0);
-					DisplayMenuToClient(ent, &g_menus[24]);
+					nextMenu = &g_menus[24];
 					break;
 
 				case 8:
@@ -2120,14 +3173,15 @@ void ClientCommand(edict_t* ent)
 					break;
 
 				case 9:
-					DisplayMenuToClient(ent, &g_menus[23]);
+					nextMenu = &g_menus[23];
 					break;
 
 				case 10:
-					DisplayMenuToClient(ent, &g_menus[21]);
+					nextMenu = &g_menus[21];
 					break;
 				}
 
+				DisplayMenuToClient(ent, nextMenu);
 				if (g_isMetamod)
 					RETURN_META(MRES_SUPERCEDE);
 
@@ -2135,7 +3189,7 @@ void ClientCommand(edict_t* ent)
 			}
 			else if (client->menu == &g_menus[23])
 			{
-				DisplayMenuToClient(ent, &g_menus[23]);
+				MenuText* nextMenu = repeatWaypointMenu;
 
 				switch (selection)
 				{
@@ -2150,7 +3204,7 @@ void ClientCommand(edict_t* ent)
 					g_waypoint->Add(6);
 					g_waypoint->ToggleFlags(WAYPOINT_SNIPER);
 					g_waypoint->SetRadius(0);
-					DisplayMenuToClient(ent, &g_menus[24]);
+					nextMenu = &g_menus[24];
 					break;
 
 				case 3:
@@ -2166,14 +3220,15 @@ void ClientCommand(edict_t* ent)
 					break;
 
 				case 9:
-					DisplayMenuToClient(ent, &g_menus[22]);
+					nextMenu = &g_menus[22];
 					break;
 
 				case 10:
-					DisplayMenuToClient(ent, &g_menus[21]);
+					nextMenu = &g_menus[21];
 					break;
 				}
 
+				DisplayMenuToClient(ent, nextMenu);
 				if (g_isMetamod)
 					RETURN_META(MRES_SUPERCEDE);
 
@@ -2181,8 +3236,6 @@ void ClientCommand(edict_t* ent)
 			}
 			else if (client->menu == &g_menus[24])
 			{
-				DisplayMenuToClient(ent, &g_menus[22]);
-
 				switch (selection)
 				{
 				case 1:
@@ -2193,6 +3246,11 @@ void ClientCommand(edict_t* ent)
 					g_waypoint->ToggleFlags(WAYPOINT_COUNTER);
 					break;
 				}
+
+				if (selection >= 1 && selection <= 3)
+					DisplayMenuToClient(ent, repeatWaypointMenu ? &g_menus[22] : nullptr);
+				else if (selection == 10)
+					DisplayMenuToClient(ent, &g_menus[22]);
 
 				if (g_isMetamod)
 					RETURN_META(MRES_SUPERCEDE);
@@ -2541,12 +3599,11 @@ void ClientCommand(edict_t* ent)
 
 	if (!g_isFakeCommand && (cstricmp(command, "say") == 0 || cstricmp(command, "say_team") == 0))
 	{
-		Bot* bot = nullptr;
-
 		if (FStrEq(arg1, "dropme") || FStrEq(arg1, "dropc4"))
 		{
-			if (FindNearestPlayer(reinterpret_cast <void**> (&bot), ent, 300.0, true, true, true))
-				bot->DiscardWeaponForUser(ent, IsNullString(cstrstr(const_cast<char*>(arg1), "c4")) ? false : true);
+			void* nearest = nullptr;
+			if (FindNearestPlayer(&nearest, ent, 300.0, true, true, true))
+				static_cast<Bot*>(nearest)->DiscardWeaponForUser(ent, FStrEq(arg1, "dropc4"));
 
 			return;
 		}
@@ -2652,8 +3709,15 @@ void ServerActivate(edict_t* pentEdictList, int edictCount, int clientMax)
 
 void ServerDeactivate(void)
 {
+	ResetBridgeNavigation();
+	ResetNavigationTools();
+	ResetMapLasers();
+	ClearPluginLaserHazards();
+	ClearEntityBreakableRules();
 	waypointLoadPending = false;
+	g_waypoint->CancelEditDraft();
 	g_netMsg->Reset();
+	SetEntityAction(-1, -1, -1);
 	for (int i = 0; i < ARRAYSIZE_HLSDK(g_clients); ++i)
 	{
 		g_clients[i] = Clients{};
@@ -2822,6 +3886,36 @@ void StartFrame(void)
 	}
 	if (!waypointLoadPending && g_analyzewaypoints)
 		g_waypoint->Analyze();
+	if (edict_t* recorder = g_waypoint->GetRouteRecorderPlayer())
+		g_waypoint->SampleWaypointRoute(recorder, HasEBotAdminAccess(recorder));
+	if (edict_t* editor = g_waypoint->GetFillPlayer())
+	{
+		const bool authorized = HasEBotAdminAccess(editor);
+		if (g_waypoint->AdvanceFill(editor, authorized) && authorized)
+		{
+			const int index = ENTINDEX(editor) - 1;
+			if (index >= 0 && index < ARRAYSIZE_HLSDK(g_clients))
+			{
+				Clients& client = g_clients[index];
+				if (client.menu == &client.waypointMenu && client.waypointMenuScreen == WaypointMenuScreen::WaypointFill)
+					ShowWaypointFillMenu(editor, client);
+			}
+		}
+	}
+	if (edict_t* editor = g_waypoint->GetOptimizationPlayer())
+	{
+		const bool authorized = HasEBotAdminAccess(editor);
+		if (g_waypoint->AdvanceOptimization(editor, authorized) && authorized)
+		{
+			const int index = ENTINDEX(editor) - 1;
+			if (index >= 0 && index < ARRAYSIZE_HLSDK(g_clients))
+			{
+				Clients& client = g_clients[index];
+				if (client.menu == &client.waypointMenu && client.waypointMenuScreen == WaypointMenuScreen::WaypointOptimizer)
+					ShowWaypointOptimizationMenu(editor, client);
+			}
+		}
+	}
 
 	if (g_isMetamod)
 		RETURN_META(MRES_IGNORED);
@@ -2863,7 +3957,10 @@ int Spawn_Post(edict_t* ent)
 	// reset bot
 	auto bot = g_botManager->GetBot(ent);
 	if (bot != nullptr)
+	{
 		bot->NewRound();
+		bot->MarkAmxxSpawn();
+	}
 
 	RETURN_META_VALUE(MRES_IGNORED, 0);
 }
@@ -3450,7 +4547,9 @@ exportc int GetEntityAPI2_Post(DLL_FUNCTIONS* functionTable, int* /*interfaceVer
 	// engine, and then calls the MOD DLL's version of GetEntityAPI to get the REAL gamedll
 	// functions this time (to use in the bot code). Post version, called only by metamod.
 
-	cmemset(functionTable, 0, sizeof(DLL_FUNCTIONS));
+	if (functionTable == nullptr)
+		return false;
+	*functionTable = DLL_FUNCTIONS{};
 
 	functionTable->pfnSpawn = Spawn_Post;
 	functionTable->pfnServerActivate = ServerActivate_Post;
@@ -3628,6 +4727,7 @@ exportc int Meta_Attach(PLUG_LOADTIME now, metamod_funcs_t* functionTable, meta_
 	gpMetaGlobals = pMGlobals;
 	cmemcpy(functionTable, &gMetaFunctionTable, sizeof(metamod_funcs_t));
 	gpGamedllFuncs = pGamedllFuncs;
+	SetAmxxBotRunning(true);
 
 	return true; // returning true enables metamod to attach this plugin
 }
@@ -3645,6 +4745,7 @@ exportc int Meta_Detach(PLUG_LOADTIME now, PL_UNLOAD_REASON reason)
 		return false; // returning false prevents metamod from unloading this plugin
 	}
 
+	SetAmxxBotRunning(false);
 	g_botManager->RemoveAll(); // kick all bots off this server
 
 	return true;
@@ -3720,27 +4821,54 @@ DLL_GIVEFNPTRSTODLL GiveFnptrsToDll(enginefuncs_t* functionTable, globalvars_t* 
 		if (g_isMetamod)
 			return; // we should stop the attempt for loading the real gamedll, since metamod handle this for us
 
-		sprintf(gameDLLName, "%s/dlls/%s", knownMod->name, !IsLinux() ? knownMod->winLib : knownMod->linuxLib);
+		snprintf(gameDLLName, sizeof(gameDLLName), "%s/dlls/%s", knownMod->name, IsLinux() ? knownMod->linuxLib : knownMod->winLib);
 		g_gameLib = new(std::nothrow) Library(gameDLLName);
 
-		if ((g_gameLib == nullptr || (g_gameLib != nullptr && !g_gameLib->IsLoaded())))
+		if (IsLinux() && (g_gameLib == nullptr || !g_gameLib->IsLoaded()))
+		{
+			for (const ModSupport_t* mod = knownMod + 1; cstrcmp(mod->name, knownMod->name) == 0; ++mod)
+			{
+				char alternative[sizeof(gameDLLName)];
+				snprintf(alternative, sizeof(alternative), "%s/dlls/%s", mod->name, mod->linuxLib);
+				std::unique_ptr<Library> library(new(std::nothrow) Library(alternative));
+				if (library && library->IsLoaded())
+				{
+					delete g_gameLib;
+					g_gameLib = library.release();
+					break;
+				}
+			}
+		}
+
+		if ((g_gameLib == nullptr || !g_gameLib->IsLoaded()) &&
+			g_engfuncs.pfnLoadFileForMe != nullptr && g_engfuncs.pfnFreeFile != nullptr)
 		{
 			// try to extract the game dll out of the steam cache
 			AddLogEntry(LOG_WARNING | LOG_IGNORE, "Trying to extract dll '%s' out of the steam cache", gameDLLName);
 
-			int size;
+			int size = 0;
 			uint8_t* buffer = (*g_engfuncs.pfnLoadFileForMe) (gameDLLName, &size);
 
 			if (buffer)
 			{
-				CreatePath(FormatBuffer("%s/dlls", GetModName()));
-				File fp(gameDLLName, "wb");
-
-				if (fp.IsValid())
+				if (size > 0)
 				{
-					// dump the game dll file and then close it
-					fp.Write(buffer, size);
-					fp.Close();
+					CreatePath(FormatBuffer("%s/dlls", GetModName()));
+					char temporary[sizeof(gameDLLName) + 4];
+					snprintf(temporary, sizeof(temporary), "%s.tmp", gameDLLName);
+					File fp(temporary, "wb");
+					const bool written = fp.Write(buffer, size) == 1;
+					const bool closed = fp.Close();
+#ifdef PLATFORM_WIN32
+					const bool installed = written && closed && MoveFileExA(temporary, gameDLLName, MOVEFILE_REPLACE_EXISTING);
+#else
+					const bool installed = written && closed && rename(temporary, gameDLLName) == 0;
+#endif
+					if (!installed)
+					{
+						remove(temporary);
+						AddLogEntry(LOG_WARNING | LOG_IGNORE, "Could not install extracted game library '%s'", gameDLLName);
+					}
 				}
 
 				FREE_FILE(buffer);
@@ -3753,7 +4881,7 @@ DLL_GIVEFNPTRSTODLL GiveFnptrsToDll(enginefuncs_t* functionTable, globalvars_t* 
 	else
 		AddLogEntry(LOG_FATAL | LOG_IGNORE, "Mod that you has started, not supported by this bot (gamedir: %s)", GetModName());
 
-	if (g_gameLib == nullptr)
+	if (g_gameLib == nullptr || !g_gameLib->IsLoaded())
 		return;
 
 	g_funcPointers = (FuncPointers_t)g_gameLib->GetFunctionAddr("GiveFnptrsToDll");

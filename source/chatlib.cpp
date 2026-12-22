@@ -374,19 +374,23 @@ void Bot::PrepareChatMessage(char* text)
 }
 
 // this function checks is string contain keyword, and generates relpy to it
+constexpr size_t ChatReplyCapacity = 256;
+
 bool Bot::CheckKeywords(char* tempMessage, char* reply)
 {
-    if (!ebot_chat.GetBool() || IsNullString(tempMessage))
+    if (!ebot_chat.GetBool() || IsNullString(tempMessage) || reply == nullptr)
         return false;
 
     ITERATE_ARRAY(g_replyFactory, i)
     {
+        if (g_replyFactory[i].replies.IsEmpty())
+            continue;
         ITERATE_ARRAY(g_replyFactory[i].keywords, j)
         {
             // check is keyword has occurred in message
             if (cstrstr(tempMessage, g_replyFactory[i].keywords[j].GetBuffer()) != nullptr)
             {
-                cstrcpy(reply, g_replyFactory[i].replies.GetRandomElement()); // update final buffer
+                snprintf(reply, ChatReplyCapacity, "%s", g_replyFactory[i].replies.GetRandomElement().GetBuffer());
                 return true;
             }
         }
@@ -396,7 +400,7 @@ bool Bot::CheckKeywords(char* tempMessage, char* reply)
     if (g_chatFactory.GetElementNumber() > CHAT_NOKW &&
         ChanceOf(40) && !g_chatFactory[CHAT_NOKW].IsEmpty())
     {
-        cstrcpy(reply, g_chatFactory[CHAT_NOKW].GetRandomElement().GetBuffer());
+        snprintf(reply, ChatReplyCapacity, "%s", g_chatFactory[CHAT_NOKW].GetRandomElement().GetBuffer());
         return true;
     }
 
@@ -407,12 +411,12 @@ bool Bot::CheckKeywords(char* tempMessage, char* reply)
 bool Bot::ParseChat(char* reply)
 {
     char tempMessage[512];
-    cstrncpy(tempMessage, m_sayTextBuffer.sayText, sizeof(tempMessage)); // copy to safe place
+    cstrncpy(tempMessage, m_sayTextBuffer.sayText, sizeof(tempMessage) - 1);
+    tempMessage[sizeof(tempMessage) - 1] = '\0';
 
     // text to uppercase for keyword parsing
-    size_t i;
-    for (i = 0; i < cstrlen(tempMessage); i++)
-        tempMessage[i] = ctoupper(tempMessage[i]);
+    for (char* character = tempMessage; *character != '\0'; ++character)
+        *character = static_cast<char>(ctoupper(*character));
 
     return CheckKeywords(tempMessage, reply);
 }
@@ -422,7 +426,7 @@ bool Bot::RepliesToPlayer(void)
 {
     if (m_sayTextBuffer.entityIndex != -1 && !IsNullString(m_sayTextBuffer.sayText))
     {
-        char text[256];
+        char text[ChatReplyCapacity];
 
         if (ParseChat(text))
         {
@@ -453,7 +457,7 @@ void Bot::ChatSay(const bool teamSay, const char* text, ...)
         return;
 
     // block looping same message
-    if (!IsNullString(m_lastStrings) && m_lastStrings == text)
+    if (!IsNullString(m_lastStrings) && cstrcmp(m_lastStrings, text) == 0)
         return;
 
     edict_t* me = GetEntity();
@@ -463,6 +467,6 @@ void Bot::ChatSay(const bool teamSay, const char* text, ...)
         return;
 
     FakeClientCommand(me, "%s \"%s\"", teamSay ? "say_team" : "say", text);
-    cstrncpy(m_lastStrings, text, sizeof(m_lastStrings));
+    snprintf(m_lastStrings, sizeof(m_lastStrings), "%s", text);
     m_lastChatEnt = me;
 }

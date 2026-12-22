@@ -216,6 +216,7 @@ int BotControl::CreateBot(String name, int skill, int personality, int team, int
 		return -1;
 	}
 	m_bots[index] = instance.release();
+	m_bots[index]->m_thinkDelay = engine->GetTime() + (index % 10) * 0.01f;
 	if (reuseSaved)
 		m_savedBotNames.PopNoReturn();
 
@@ -403,10 +404,13 @@ void BotControl::Think(void)
 	}
 
 	BeginLocalNavigationUpdate();
+	UpdateBridgeNavigation();
+	BeginPathFrame();
+	UpdateMapLasers();
+	UpdateDangerScan();
 	const int slots = ARRAYSIZE_HLSDK(m_bots);
-	const int start = noGraph ? m_localUpdateStart : 0;
-	if (noGraph)
-		m_localUpdateStart = (start + 1) % slots;
+	const int start = m_localUpdateStart;
+	m_localUpdateStart = (start + 1) % slots;
 
 	for (int offset = 0; offset < slots; ++offset)
 	{
@@ -434,9 +438,13 @@ void BotControl::Think(void)
 			bot->FacePosition();
 		if (m_bots[slot] == bot && GetIndex(bot->GetEntity()) == slot)
 			bot->RunPlayer();
+		if (m_bots[slot] == bot && GetIndex(bot->GetEntity()) == slot && !bot->m_kickPending)
+			bot->EmitAmxxEvents();
 		m_frameBot = nullptr;
 		m_retiredFrameBot.reset();
 	}
+	EndPathFrame();
+	UpdateNavigationTools();
 }
 
 // this function putting bot creation process to queue to prevent engine crashes
@@ -554,6 +562,7 @@ void BotControl::InitQuota(void)
 	m_lastBotJoin = -1.0f;
 	m_localUpdateStart = 0;
 	BeginLocalNavigationUpdate(true);
+	ResetMapLasers();
 	m_randomPopulationActive = false;
 	for (Bot* bot : m_bots)
 	{
@@ -592,6 +601,8 @@ void BotControl::InvalidateWaypointRoutes(void)
 		for (int16& index : bot->m_waypoint.index)
 			index = -1;
 		bot->m_waypointFlags = bot->m_currentTravelFlags = 0;
+		bot->m_safety = Bot::NavigationSafety{};
+		bot->FinishOrder(4);
 		bot->m_enemyReachableTimer = 0.0f;
 		bot->m_isEnemyReachable = false;
 		bot->m_destOrigin = bot->m_waypointOrigin = bot->pev->origin;
@@ -1135,9 +1146,52 @@ Bot::~Bot(void)
 		g_botNames[m_registeredNameIndex].isUsed = false;
 }
 
+void Bot::SetBehaviorProfile(BotBehaviorProfile profile)
+{
+	if (m_behaviorProfile == profile)
+		return;
+	if (m_behaviorProfile == BotBehaviorProfile::Default)
+	{
+		m_originalPersonality = m_personality;
+		m_originalAggression = m_baseAgressionLevel;
+		m_originalFear = m_baseFearLevel;
+	}
+
+	switch (profile)
+	{
+	case BotBehaviorProfile::Default:
+		m_personality = m_originalPersonality;
+		m_baseAgressionLevel = m_originalAggression;
+		m_baseFearLevel = m_originalFear;
+		break;
+	case BotBehaviorProfile::Aggressive:
+		m_personality = PERSONALITY_RUSHER;
+		m_baseAgressionLevel = 1.0f;
+		m_baseFearLevel = 0.20f;
+		break;
+	case BotBehaviorProfile::Defensive:
+		m_personality = PERSONALITY_CAREFUL;
+		m_baseAgressionLevel = 0.25f;
+		m_baseFearLevel = 0.85f;
+		break;
+	case BotBehaviorProfile::Support:
+		m_personality = PERSONALITY_NORMAL;
+		m_baseAgressionLevel = 0.50f;
+		m_baseFearLevel = 0.65f;
+		break;
+	}
+	m_behaviorProfile = profile;
+	m_agressionLevel = m_baseAgressionLevel;
+	m_fearLevel = m_baseFearLevel;
+}
+
 // this function initializes a bot after creation & at the start of each round
 void Bot::NewRound(void)
 {
+	FinishOrder(4);
+	m_script = ScriptControls{};
+	m_blockingHazard = m_hazardAction = m_rejectReason = m_reloadEvent = 0;
+	m_nextMapLaserRepath = 0.0f;
 	if (m_localNavigation.active)
 		ResetLocalNavigation();
 
@@ -1158,6 +1212,7 @@ void Bot::NewRound(void)
 	m_weaponSelectDelay = engine->GetTime();
 	m_currentWaypointIndex = -1;
 	m_cachedWaypointIndex = -1;
+	m_safety = NavigationSafety{};
 	m_currentTravelFlags = 0;
 	m_destOrigin = nullvec;
 	m_prevGoalIndex = -1;
@@ -1230,6 +1285,8 @@ void Bot::NewRound(void)
 	for (auto& hostage : m_hostages)
 		hostage = nullptr;
 
+	m_emergencyWeapon = 0;
+	m_fire = FireState{};
 	m_isReloading = false;
 	m_reloadState = RSTATE_NONE;
 

@@ -32,6 +32,7 @@
 #include <float.h>
 #include <time.h>
 #include <stdarg.h>
+#include <memory>
 #include <new>
 
 #pragma warning (disable : 4996) // get rid of this
@@ -494,7 +495,7 @@ public:
 
     inline bool operator != (const Vector& right) const
     {
-        return !Math::FltEqual(x, right.x) && !Math::FltEqual(y, right.y) && !Math::FltEqual(z, right.z);
+        return !(*this == right);
     }
 
     inline const Vector& operator = (const Vector& right)
@@ -894,24 +895,22 @@ public:
 
         if (static_cast<size_t>(checkSize) > SIZE_MAX / sizeof(T))
             return false;
-        T* buffer = new(std::nothrow) T[checkSize]{};
-        if (buffer == nullptr)
+        std::unique_ptr<T[]> buffer(new(std::nothrow) T[checkSize]{});
+        if (!buffer)
             return false;
 
+        int copied = 0;
         if (keepData && m_elements != nullptr)
         {
-            if (checkSize < m_itemCount)
-                m_itemCount = checkSize;
-
-            int i;
-            for (i = 0; i < m_itemCount; i++)
+            copied = cmin(checkSize, m_itemCount);
+            for (int i = 0; i < copied; ++i)
                 buffer[i] = m_elements[i];
         }
-        else if (!keepData)
-            m_itemCount = 0;
 
-        delete[] m_elements;
-        m_elements = buffer;
+        if (m_elements != nullptr)
+            delete[] m_elements;
+        m_elements = buffer.release();
+        m_itemCount = copied;
         m_itemSize = checkSize;
         return true;
     }
@@ -1072,11 +1071,29 @@ public:
             return false;
         const int newSize = start + count;
 
+        std::unique_ptr<T[]> sourceCopy;
+        const auto base = reinterpret_cast<uintptr_t>(m_elements);
+        const auto source = reinterpret_cast<uintptr_t>(objects);
+        if (m_elements != nullptr && source >= base && (source - base) / sizeof(T) < static_cast<size_t>(m_itemSize))
+        {
+            const size_t offset = (source - base) / sizeof(T);
+            if (static_cast<size_t>(count) > static_cast<size_t>(m_itemSize) - offset)
+                return false;
+            sourceCopy.reset(new(std::nothrow) T[count]{});
+            if (!sourceCopy)
+                return false;
+            for (int i = 0; i < count; ++i)
+                sourceCopy[i] = objects[i];
+            objects = sourceCopy.get();
+        }
+
         if (newSize > m_itemSize)
         {
             if (!enlarge || !SetSize(newSize))
                 return false;
         }
+        if (m_elements == nullptr)
+            return false;
 
         if (index >= m_itemCount)
         {
@@ -1612,7 +1629,10 @@ public:
     void ReleaseBuffer(void)
     {
         if (m_bufferPtr != nullptr)
+        {
+            m_bufferPtr[m_allocatedSize] = 0;
             ReleaseBuffer(static_cast<int>(strlen(m_bufferPtr)));
+        }
     }
 
     //
@@ -1857,7 +1877,7 @@ public:
 
     operator char* (void)
     {
-        return const_cast<char*>(GetBuffer());
+        return GetBuffer(0);
     }
 
     operator int(void)
@@ -1995,7 +2015,7 @@ public:
         if (index < 0 || index > m_stringLength)
             return -1;
 
-        return m_bufferPtr[index];
+        return m_bufferPtr ? m_bufferPtr[index] : 0;
     }
 
     //
@@ -2121,6 +2141,8 @@ public:
     //
     String ToReverse(void)
     {
+        if (IsEmpty())
+            return String();
         char* source = m_bufferPtr + GetLength() - 1;
         char* dest = m_bufferPtr;
 
@@ -2196,7 +2218,7 @@ public:
     //
     int CompareI(String& string) const
     {
-        return cstricmp(m_bufferPtr, string.m_bufferPtr);
+        return cstricmp(GetBuffer(), string.GetBuffer());
     }
 
     //
@@ -2226,7 +2248,7 @@ public:
     //
     int CompareI(const char* str) const
     {
-        return cstricmp(m_bufferPtr, str);
+        return cstricmp(GetBuffer(), str ? str : "");
     }
 
     //
@@ -2272,6 +2294,10 @@ public:
     //
     int Find(const char input, const int startIndex) const
     {
+        if (startIndex < 0 || startIndex > m_stringLength)
+            return -1;
+        if (!m_bufferPtr)
+            return input == 0 ? 0 : -1;
         char* str = m_bufferPtr + startIndex;
 
         for (;;)
@@ -2314,6 +2340,8 @@ public:
     //
     int Find(const String& string, int startIndex) const
     {
+        if (startIndex < 0 || startIndex > m_stringLength)
+            return -1;
         if (!string.m_stringLength)
             return startIndex;
 
@@ -2703,7 +2731,7 @@ public:
     //
     bool Contains(const String& what)
     {
-        return cstrstr(m_bufferPtr, what.m_bufferPtr) != nullptr;
+        return strstr(GetBuffer(), what.GetBuffer()) != nullptr;
     }
 
     //
@@ -2716,7 +2744,7 @@ public:
     unsigned long Hash(void)
     {
         unsigned long hash = 0;
-        const char* ptr = m_bufferPtr;
+        const char* ptr = GetBuffer();
 
         while (*ptr)
         {
@@ -3028,7 +3056,7 @@ public:
     // Returns:
     //  Numbers of bytes written to file.
     //
-    int Write(void* buffer, const int size, const int count = 1)
+    int Write(const void* buffer, const int size, const int count = 1)
     {
         return m_handle != nullptr && buffer != nullptr && size > 0 && count > 0 ?
             static_cast<int>(fwrite(buffer, size, count, m_handle)) : 0;

@@ -25,6 +25,7 @@
 //
 
 #include <core.h>
+#include <cmath>
 
 // console variables
 ConVar ebot_debug("ebot_debug", "0");
@@ -2014,6 +2015,8 @@ void Bot::PushTask(BotTask id, float desire, int data, float time, bool resume, 
 	if (!m_tasks.IsEmpty())
 	{
 		TaskItem& item = m_tasks.Last();
+		if (item.scripted && !force)
+			return;
 
 		if (item.id == id)
 		{
@@ -2022,7 +2025,7 @@ void Bot::PushTask(BotTask id, float desire, int data, float time, bool resume, 
 		}
 	}
 
-	TaskItem item;
+	TaskItem item{};
 
 	item.id = id;
 	item.desire = desire;
@@ -2055,7 +2058,7 @@ TaskItem* Bot::GetCurrentTask(void)
 	{
 		m_tasks.Destroy();
 
-		TaskItem task;
+		TaskItem task{};
 
 		task.id = TASK_NORMAL;
 		task.desire = TASKPRI_NORMAL;
@@ -2177,7 +2180,7 @@ void Bot::CheckGrenadeThrow(void)
 	else if (!FNullEnt(m_enemy))
 		targetEntity = m_enemy;
 
-	if (FNullEnt(targetEntity))
+	if (targetEntity == nullptr || targetEntity->free || FNullEnt(targetEntity))
 	{
 		m_states &= ~(STATE_THROWEXPLODE | STATE_THROWFLASH | STATE_THROWSMOKE);
 		m_grenadeCheckTime = AddTime(1.0f);
@@ -2204,6 +2207,7 @@ void Bot::CheckGrenadeThrow(void)
 
 			if (allowThrowing && m_seeEnemyTime + 2.0f < engine->GetTime())
 			{
+				allowThrowing = false;
 				Vector enemyPredict = (targetEntity->v.velocity * 0.5f).SkipZ() + targetOrigin;
 				int searchTab[4], count = 4;
 
@@ -2218,21 +2222,24 @@ void Bot::CheckGrenadeThrow(void)
 
 				while (count >= 0)
 				{
-					allowThrowing = true;
-
-					// check the throwing
-					m_throw = g_waypoint->GetPath(searchTab[count--])->origin;
-					Vector src = CheckThrow(EyePosition(), m_throw);
+					const Path* waypoint = g_waypoint->GetPath(searchTab[count--]);
+					if (waypoint == nullptr)
+						continue;
+					const Vector aim = waypoint->origin;
+					Vector src = CheckThrow(EyePosition(), aim);
 
 					if (src.GetLengthSquared() <= SquaredF(100.0f))
-						src = CheckToss(EyePosition(), m_throw);
-
-					if (src == nullvec)
-						allowThrowing = false;
-					else
+						src = CheckToss(EyePosition(), aim);
+					if (src != nullvec)
+					{
+						m_throw = aim;
+						allowThrowing = true;
 						break;
+					}
 				}
 			}
+			else if (allowThrowing)
+				m_throw = targetOrigin;
 
 			// start explosive grenade throwing?
 			if (allowThrowing)
@@ -2253,25 +2260,27 @@ void Bot::CheckGrenadeThrow(void)
 	}
 	else if (grenadeToThrow == WEAPON_FBGRENADE && (targetOrigin - pev->origin).GetLengthSquared() <= SquaredF(800.0f) && !(m_aimFlags & AIM_ENEMY))
 	{
-		bool allowThrowing = true;
+		bool allowThrowing = false;
 		Array <int> inRadius;
 
 		g_waypoint->FindInRadius(inRadius, 256, (targetOrigin + (targetEntity->v.velocity * 0.5f).SkipZ()));
 
 		ITERATE_ARRAY(inRadius, i)
 		{
-			if (m_numFriendsLeft > 0 && GetNearbyFriendsNearPosition(g_waypoint->GetPath(i)->origin, 256.0f) > 0)
+			const Path* waypoint = g_waypoint->GetPath(inRadius[i]);
+			if (waypoint == nullptr || (m_numFriendsLeft > 0 && GetNearbyFriendsNearPosition(waypoint->origin, 256.0f) > 0))
 				continue;
 
-			m_throw = g_waypoint->GetPath(i)->origin;
-			Vector src = CheckThrow(EyePosition(), m_throw);
+			const Vector aim = waypoint->origin;
+			Vector src = CheckThrow(EyePosition(), aim);
 
 			if (src.GetLengthSquared() <= SquaredF(100.0f))
-				src = CheckToss(EyePosition(), m_throw);
+				src = CheckToss(EyePosition(), aim);
 
 			if (src == nullvec)
 				continue;
 
+			m_throw = aim;
 			allowThrowing = true;
 			break;
 		}
@@ -2307,11 +2316,11 @@ bool Bot::IsOnAttackDistance(edict_t* targetEntity, float distance)
 bool Bot::ReactOnEnemy(void)
 {
 	// NO!
-	if (IsOnLadder())
-		return m_isEnemyReachable = false;
-
-	if (FNullEnt(m_enemy))
-		return m_isEnemyReachable = false;
+	if (IsOnLadder() || FNullEnt(m_enemy))
+	{
+		m_isEnemyReachable = false;
+		return false;
+	}
 
 	if (m_enemyReachableTimer < engine->GetTime())
 	{
@@ -2321,7 +2330,8 @@ bool Bot::ReactOnEnemy(void)
 		if (currentWaypoint == nullptr || !IsValidWaypoint(enemyIndex))
 		{
 			m_enemyReachableTimer = AddTime(0.5f);
-			return m_isEnemyReachable = false;
+			m_isEnemyReachable = false;
+			return false;
 		}
 
 		if (m_isZombieBot)
@@ -2431,7 +2441,8 @@ bool Bot::ReactOnEnemy(void)
 								const Vector origin = GetBottomOrigin(GetEntity());
 
 								TraceResult tr{};
-								TraceLine(Vector(origin.x, origin.y, (origin.z + (pev->flags & FL_DUCKING) ? 6.0f : 12.0f)), enemyHead, true, true, GetEntity(), &tr);
+								const float offset = (pev->flags & FL_DUCKING) ? 6.0f : 12.0f;
+								TraceLine(origin + Vector(0.0f, 0.0f, offset), enemyHead, true, true, GetEntity(), &tr);
 								if (tr.flFraction == 1.0f)
 								{
 									m_isEnemyReachable = true;
@@ -3090,7 +3101,7 @@ void Bot::CheckRadioCommands(void)
 						if (FNullEnt(client.ent))
 							continue;
 
-						if (!(client.flags & CFLAG_USED) || !(client.flags & CFLAG_USED) || client.team == m_team)
+						if (!(client.flags & CFLAG_USED) || !(client.flags & CFLAG_ALIVE) || client.team == m_team)
 							continue;
 
 						const float dist = (GetEntityOrigin(m_radioEntity) - client.origin).GetLengthSquared();
@@ -3173,7 +3184,7 @@ float Bot::GetWalkSpeed(void)
 
 bool Bot::IsNotAttackLab(edict_t* entity)
 {
-	if (FNullEnt(entity))
+	if (FNullEnt(entity) || IsAmxxUserIgnored(entity) || !AllowsEntityBreakableRule(entity))
 		return true;
 
 	if (entity->v.takedamage == DAMAGE_NO)
@@ -3204,7 +3215,7 @@ void Bot::ChooseAimDirection(void)
 	if (!m_canChooseAimDirection)
 		return;
 
-	if (m_aimStopTime > engine->GetTime() && FNullEnt(m_enemy) && FNullEnt(m_breakableEntity))
+	if (m_aimStopTime > engine->GetTime() && FNullEnt(m_enemy) && !HasLiveBreakable())
 		return;
 
 	TraceResult tr{};
@@ -3391,7 +3402,7 @@ void Bot::ChooseAimDirection(void)
 		if (!IsValidWaypoint(m_currentWaypointIndex))
 			return;
 
-		if (!FNullEnt(m_breakableEntity) && m_breakableEntity->v.health > 0.0f && m_breakable != nullvec)
+		if (HasLiveBreakable() && m_breakable != nullvec)
 			m_lookAt = m_breakable;
 		else if (m_waypoint.flags & WAYPOINT_LADDER)
 		{
@@ -3423,13 +3434,32 @@ void Bot::RunPlayer(void)
 {
 	if (m_localNavigation.active)
 		PrepareLocalMovement();
+	float forward = m_moveSpeed;
+	float strafe = m_strafeSpeed;
+	int buttons = pev->button;
+	ApplyScriptMovement(forward, strafe, buttons);
+	SteerToLedge(forward, strafe);
+	const bool escaping = EscapeDanger(forward, strafe, buttons);
+	if (!escaping)
+		AvoidDanger(forward, strafe, buttons);
+	AvoidMapLasers(forward, strafe, buttons);
+	// Escape steps already require walkable support, even when backing out.
+	if (!escaping)
+		GuardRetreat(forward, strafe, buttons);
 	m_msecVal = (engine->GetTime() - m_msecInterval) * 1000.0f;
 	m_msecInterval = engine->GetTime();
-	(*g_engfuncs.pfnRunPlayerMove) (GetEntity(), m_moveAngles, m_moveSpeed, m_strafeSpeed, 0.0f, static_cast <unsigned short> (pev->button), static_cast <uint8_t> (pev->impulse), static_cast <uint8_t> (m_msecVal));
+	(*g_engfuncs.pfnRunPlayerMove) (GetEntity(), m_moveAngles, forward, strafe, 0.0f, static_cast <unsigned short> (buttons), static_cast <uint8_t> (pev->impulse), static_cast <uint8_t> (m_msecVal));
 }
 
 void Bot::Think(void)
 {
+	m_fire.reason = "inactive";
+	m_fire.mode = "-";
+	m_fire.alignment = m_fire.required = 0;
+	if (m_safety.jumpTo >= 0)
+		CheckJumpRecovery();
+	UpdateScriptControls();
+	UpdateOrder();
 	pev->button = 0;
 	m_moveSpeed = 0.0f;
 	m_strafeSpeed = 0.0f;
@@ -3461,7 +3491,7 @@ void Bot::Think(void)
 		SecondThink();
 
 
-		if (FNullEnt(m_breakableEntity) || m_breakableEntity->v.health <= 0.0f)
+		if (!HasLiveBreakable())
 		{
 			m_breakableEntity = nullptr;
 			m_breakable = nullvec;
@@ -3469,6 +3499,7 @@ void Bot::Think(void)
 
 		m_isZombieBot = IsZombieEntity(GetEntity());
 		m_team = GetTeam(GetEntity());
+		RefreshProfile();
 		m_isAlive = IsAlive(GetEntity());
 		m_isBomber = pev->weapons & (1 << WEAPON_C4);
 		m_index = GetIndex();
@@ -3573,7 +3604,9 @@ void Bot::Think(void)
 			if (m_buyingFinished && !(pev->maxspeed < 10.0f && GetCurrentTaskID() != TASK_PLANTBOMB && GetCurrentTaskID() != TASK_DEFUSEBOMB) && !ebot_stopbots.GetBool())
 				botMovement = true;
 
-			if (!localNavigation && m_randomattacktimer < engine->GetTime() && !engine->IsFriendlyFireOn() && !HasHostage()) // simulate players with random knife attacks
+			const bool scriptOverride = !m_tasks.IsEmpty() && m_tasks.Last().id == TASK_AMXX_OVERRIDE;
+			if (!localNavigation && !scriptOverride && m_randomattacktimer < engine->GetTime() &&
+				!engine->IsFriendlyFireOn() && !HasHostage()) // simulate players with random knife attacks
 			{
 				if (m_isStuck && m_personality != PERSONALITY_CAREFUL)
 				{
@@ -3608,7 +3641,13 @@ void Bot::Think(void)
 	if (localNavigation)
 	{
 		if (botMovement && m_isAlive)
-			ThinkLocalNavigation();
+		{
+			m_fire.reason = "script control";
+			if (!RunLocalScriptProcess())
+				ThinkLocalNavigation();
+			else if (m_isReloading || (m_reloadState != RSTATE_NONE && m_reloadCheckTime <= engine->GetTime()))
+				CheckReload();
+		}
 		else
 			m_localNavigation.moveDirection = nullvec;
 	}
@@ -3618,6 +3657,8 @@ void Bot::Think(void)
 		MoveAction();
 		DebugModeMsg();
 	}
+	if (botMovement && m_isAlive)
+		ApplyScriptAim();
 }
 
 void Bot::SecondThink(void)
@@ -4031,6 +4072,20 @@ void Bot::RunTask(void)
 
 	switch (GetCurrentTaskID())
 	{
+	case TASK_AMXX_OVERRIDE:
+		if (!m_script.pathPaused && !m_navNode.IsEmpty())
+			DoWaypointNav();
+		else
+		{
+			m_moveToGoal = m_checkTerrain = false;
+			m_moveSpeed = m_strafeSpeed = 0.0f;
+		}
+		break;
+
+	case TASK_AMXX_USEBUTTON:
+		UseScriptButton();
+		break;
+
 		// normal task
 	case TASK_NORMAL:
 		TaskNormal();
@@ -4331,7 +4386,7 @@ void Bot::RunTask(void)
 			m_blindCampPoint = -1;
 		}
 
-		if (m_blindTime < engine->GetTime())
+		if (m_blindTime < engine->GetTime() && !GetCurrentTask()->scripted)
 			TaskComplete();
 
 		break;
@@ -4431,8 +4486,8 @@ void Bot::RunTask(void)
 
 				if (crouch)
 				{
-					const Vector& src = pev->origin - Vector(0.0f, 0.0f, 18.0f);
-					if (IsVisible(src, m_enemy))
+					const Vector crouchOrigin = pev->origin - Vector(0.0f, 0.0f, 18.0f);
+					if (IsVisible(crouchOrigin, m_enemy))
 						m_duckTime = engine->GetTime() + m_frameInterval;
 				}
 			}
@@ -4478,10 +4533,10 @@ void Bot::RunTask(void)
 				Array <int> MeshWaypoints;
 				if (GetCurrentTaskTime() > engine->GetTime() + 60.0f)
 				{
-					for (int i = 0; i < g_waypoint->m_hmMeshPoints.GetElementNumber(); i++)
+					for (int meshPoint = 0; meshPoint < g_waypoint->m_hmMeshPoints.GetElementNumber(); ++meshPoint)
 					{
 						int index;
-						if (!g_waypoint->m_hmMeshPoints.GetAt(i, index))
+						if (!g_waypoint->m_hmMeshPoints.GetAt(meshPoint, index))
 							continue;
 
 						const Path* pointer = g_waypoint->GetPath(index);
@@ -5521,8 +5576,10 @@ void Bot::RunTask(void)
 		// shooting breakables in the way action
 	case TASK_DESTROYBREAKABLE:
 		// breakable destroyed?
-		if (FNullEnt(m_breakableEntity) || m_breakableEntity->v.health <= 0.0f)
+		if (!HasLiveBreakable())
 		{
+			m_breakableEntity = nullptr;
+			m_breakable = nullvec;
 			TaskComplete();
 			return;
 		}
@@ -5551,7 +5608,6 @@ void Bot::RunTask(void)
 
 			m_strafeSpeed = 0.0f;
 			m_wantsToFire = true;
-			m_shootTime = engine->GetTime();
 		}
 		else
 		{
@@ -6117,10 +6173,10 @@ void Bot::BotAI(void)
 {
 	m_checkTerrain = true;
 	m_moveToGoal = true;
+	m_fire.reason = "no fire request";
 	m_wantsToFire = false;
 
 	float movedDistance = 4.0f; // length of different vector (distance bot moved)
-	TraceResult tr{};
 
 	// warning: the following timers aren't frame independent so it varies on slower/faster computers
 
@@ -6152,19 +6208,29 @@ void Bot::BotAI(void)
 	}
 
 	// do all sensing, calculate/filter all actions here
-	SetConditions();
+	if (m_tasks.IsEmpty() || GetCurrentTaskID() != TASK_AMXX_OVERRIDE || GetCurrentTask()->defaultChecks)
+		SetConditions();
 
 	m_isUsingGrenade = false;
 
-	RunTask(); // execute current task
-	ChooseAimDirection();
+	if (!NavigateOrder())
+		RunTask(); // execute current task
+	const bool scriptOverride = GetCurrentTaskID() == TASK_AMXX_OVERRIDE;
+	if (!scriptOverride || GetCurrentTask()->defaultLook)
+		ChooseAimDirection();
+	else
+		m_wantsToFire = false;
 
 	// the bots wants to fire at something?
-	if (m_wantsToFire && !m_isUsingGrenade && m_shootTime < engine->GetTime())
-		FireWeapon(); // if bot didn't fire a bullet try again next frame
+	if (m_isUsingGrenade)
+		m_fire.reason = "using grenade";
+	else if (scriptOverride && !GetCurrentTask()->defaultLook)
+		m_fire.reason = "script control";
+	else
+		TryFire(m_wantsToFire);
 
 	 // check for reloading
-	if (m_reloadCheckTime < engine->GetTime())
+	if (m_isReloading || m_reloadCheckTime <= engine->GetTime())
 		CheckReload();
 
 	// set the reaction time (surprise momentum) different each frame according to skill
@@ -6182,7 +6248,7 @@ void Bot::BotAI(void)
 	if (GetCurrentTaskID() == TASK_CAMP || GetCurrentTaskID() == TASK_DESTROYBREAKABLE)
 		SelectBestWeapon();
 
-	if (IsZombieMode())
+	if (!scriptOverride && IsZombieMode())
 	{
 		if (m_isZombieBot)
 			ZombieModeAi();
@@ -6200,14 +6266,14 @@ void Bot::BotAI(void)
 			extern ConVar ebot_escape;
 			if (ebot_escape.GetBool() && GetCurrentTaskID() != TASK_CAMP && GetCurrentTaskID() != TASK_DESTROYBREAKABLE)
 			{
-				if (FNullEnt(m_enemy) && FNullEnt(m_breakableEntity) && m_seeEnemyTime + 2.0f < engine->GetTime())
+				if (FNullEnt(m_enemy) && !HasLiveBreakable() && m_seeEnemyTime + 2.0f < engine->GetTime())
 					SelectKnife();
 			}
 			else if (m_currentWeapon == WEAPON_KNIFE)
 				SelectBestWeapon();
 		}
 	}
-	else if (g_gameVersion != HALFLIFE)
+	else if (!scriptOverride && g_gameVersion != HALFLIFE)
 	{
 		// if there's some radio message to respond, check it
 		if (m_radioOrder != 0)
@@ -6279,9 +6345,9 @@ void Bot::BotAI(void)
 	{
 		if (IsValidWaypoint(m_currentWaypointIndex) && m_waypoint.flags & WAYPOINT_WAITUNTIL)
 		{
-			TraceResult tr{};
-			TraceLine(m_waypoint.origin, m_waypoint.origin - Vector(0.0f, 0.0f, 60.0f), false, false, GetEntity(), &tr);
-			if (tr.flFraction == 1.0f)
+			TraceResult floorTrace{};
+			TraceLine(m_waypoint.origin, m_waypoint.origin - Vector(0.0f, 0.0f, 60.0f), false, false, GetEntity(), &floorTrace);
+			if (floorTrace.flFraction == 1.0f)
 			{
 				m_moveSpeed = 0.0f;
 				m_strafeSpeed = 0.0f;
@@ -6353,7 +6419,7 @@ void Bot::BotAI(void)
 
 	if (m_checkTerrain)
 	{
-		TraceResult tr{};
+		TraceResult terrainTrace{};
 
 		m_isStuck = false;
 		CheckCloseAvoidance(directionNormal);
@@ -6376,7 +6442,7 @@ void Bot::BotAI(void)
 			else
 			{
 				// test if there's something ahead blocking the way
-				if (!IsOnLadder() && CantMoveForward(directionNormal, &tr))
+				if (!IsOnLadder() && CantMoveForward(directionNormal, &terrainTrace))
 				{
 					if (m_firstCollideTime == 0.0f)
 						m_firstCollideTime = engine->GetTime() + 0.2f;
@@ -6426,7 +6492,7 @@ void Bot::BotAI(void)
 				{
 					Vector src, dest;
 
-					int state[8];
+					int state[8]{};
 					int i = 0;
 
 					// first 4 entries hold the possible collision states
@@ -6462,17 +6528,17 @@ void Bot::BotAI(void)
 						src = pev->origin + g_pGlobals->v_right * 32.0f;
 						dest = src + testDir * 32.0f;
 
-						TraceHull(src, dest, true, head_hull, pev->pContainingEntity, &tr);
+						TraceHull(src, dest, true, head_hull, pev->pContainingEntity, &terrainTrace);
 
-						if (tr.flFraction != 1.0f)
+						if (terrainTrace.flFraction != 1.0f)
 							blockedRight = true;
 
 						src = pev->origin - g_pGlobals->v_right * 32.0f;
 						dest = src + testDir * 32.0f;
 
-						TraceHull(src, dest, true, head_hull, pev->pContainingEntity, &tr);
+						TraceHull(src, dest, true, head_hull, pev->pContainingEntity, &terrainTrace);
 
-						if (tr.flFraction != 1.0f)
+						if (terrainTrace.flFraction != 1.0f)
 							blockedLeft = true;
 
 						if (dirLeft)
@@ -6494,7 +6560,8 @@ void Bot::BotAI(void)
 							state[i] -= 5;
 					}
 
-					// now weight all possible states
+					// Scores occupy slots 4 and 5 for strafing, 6 for jumping, and 7 for ducking.
+					i = 6;
 					if (bits & COPROBE_JUMP)
 					{
 						state[i] = 0;
@@ -6512,16 +6579,16 @@ void Bot::BotAI(void)
 							src = EyePosition();
 							src = src + g_pGlobals->v_right * 16.0f;
 
-							TraceHull(src, m_destOrigin, true, point_hull, pev->pContainingEntity, &tr);
+							TraceHull(src, m_destOrigin, true, point_hull, pev->pContainingEntity, &terrainTrace);
 
-							if (tr.flFraction >= 1.0f)
+							if (terrainTrace.flFraction >= 1.0f)
 							{
 								src = EyePosition();
 								src = src - g_pGlobals->v_right * 16.0f;
 
-								TraceHull(src, m_destOrigin, true, point_hull, pev->pContainingEntity, &tr);
+								TraceHull(src, m_destOrigin, true, point_hull, pev->pContainingEntity, &terrainTrace);
 
-								if (tr.flFraction >= 1.0f)
+								if (terrainTrace.flFraction >= 1.0f)
 									state[i] += 5;
 							}
 						}
@@ -6532,9 +6599,9 @@ void Bot::BotAI(void)
 							src = pev->origin + Vector(0.0f, 0.0f, -17.0f);
 
 						dest = src + directionNormal * 32.0f;
-						TraceHull(src, dest, true, point_hull, pev->pContainingEntity, &tr);
+						TraceHull(src, dest, true, point_hull, pev->pContainingEntity, &terrainTrace);
 
-						if (tr.flFraction != 1.0f)
+						if (terrainTrace.flFraction != 1.0f)
 							state[i] += 10;
 					}
 					else
@@ -6564,17 +6631,17 @@ void Bot::BotAI(void)
 						isSorting = false;
 						for (i = 0; i < 3; i++)
 						{
-							if (state[i + 3] < state[i + 3 + 1])
+							if (state[i + 4] < state[i + 5])
 							{
 								int temp = state[i];
 
 								state[i] = state[i + 1];
 								state[i + 1] = temp;
 
-								temp = state[i + 3];
+								temp = state[i + 4];
 
-								state[i + 3] = state[i + 4];
-								state[i + 4] = temp;
+								state[i + 4] = state[i + 5];
+								state[i + 5] = temp;
 
 								isSorting = true;
 							}
@@ -6599,10 +6666,16 @@ void Bot::BotAI(void)
 					m_collStateIndex++;
 					m_probeTime = engine->GetTime() + 0.5f;
 
-					if (m_collStateIndex > 3)
+					if (m_collStateIndex >= ARRAYSIZE_HLSDK(m_collideMoves))
 					{
-						m_navTimeset = engine->GetTime() - 5.0f;
 						ResetCollideState();
+						if (IsOnFloor() && IsValidWaypoint(m_prevWptIndex) && IsValidWaypoint(m_currentWaypointIndex) &&
+							!m_navNode.IsEmpty() && !HasLiveBreakable() && !(m_waypointFlags & WAYPOINT_LIFT))
+						{
+							RejectLink(m_prevWptIndex, m_currentWaypointIndex, true);
+							return;
+						}
+						m_navTimeset = engine->GetTime() - 5.0f;
 					}
 				}
 
@@ -6744,14 +6817,27 @@ void Bot::ResetCollideState(void)
 
 int Bot::GetAmmo(void)
 {
-	if (g_weaponDefs[m_currentWeapon].ammo1 == -1)
+	if (m_currentWeapon < 0 || m_currentWeapon >= Const_MaxWeapons)
 		return 0;
-
-	return m_ammo[g_weaponDefs[m_currentWeapon].ammo1];
+	const int ammo = g_weaponDefs[m_currentWeapon].ammo1;
+	return ammo >= 0 && ammo < MAX_AMMO_SLOTS ? cmax(0, m_ammo[ammo]) : 0;
 }
 
-void Bot::TakeDamage(edict_t* inflictor, int /*damage*/, int /*armor*/, int bits)
+void Bot::TakeDamage(edict_t* inflictor, int damage, int armor, int bits)
 {
+	// GoldSrc world damage: crush, burn, freeze, shock, radiation and acid.
+	// Exclude falls, drowning, bullets and explosions from location memory.
+	constexpr int environmentalBits = (1 << 0) | (1 << 3) | (1 << 4) | (1 << 8) | (1 << 18) | (1 << 20);
+	extern ConVar ebot_environment;
+	if ((damage > 0 || armor > 0) && ebot_environment.GetBool() &&
+		((FNullEnt(inflictor) && (bits & environmentalBits)) ||
+		 (!FNullEnt(inflictor) && !inflictor->free && FClassnameIs(inflictor, "trigger_hurt"))))
+	{
+		m_safety.hurtSpot = pev->origin;
+		m_safety.hurtUntil = engine->GetTime() + 1.0f;
+		return;
+	}
+
 	if (FNullEnt(inflictor) || inflictor == GetEntity())
 		return;
 
@@ -6912,6 +6998,8 @@ Vector Bot::CheckToss(const Vector& start, Vector end)
 {
 	TraceResult tr{};
 	float gravity = engine->GetGravity() * 0.54f;
+	if (!(gravity > 0.0f))
+		return nullvec;
 
 	end = end - pev->velocity;
 	end.z -= 15.0f;
@@ -6924,6 +7012,8 @@ Vector Bot::CheckToss(const Vector& start, Vector end)
 
 	if (tr.flFraction < 1.0f)
 	{
+		if (tr.pHit == nullptr)
+			return nullvec;
 		midPoint = tr.vecEndPos;
 		midPoint.z = tr.pHit->v.absmin.z - 1.0f;
 	}
@@ -6935,7 +7025,7 @@ Vector Bot::CheckToss(const Vector& start, Vector end)
 	float timeOne = csqrtf((midPoint.z - start.z) / half);
 	float timeTwo = csqrtf((midPoint.z - end.z) / half);
 
-	if (timeOne < 0.1)
+	if (!(timeOne >= 0.1f) || !std::isfinite(timeTwo))
 		return nullvec;
 
 	Vector nadeVelocity = (end - start) / (timeOne + timeTwo);
@@ -6971,7 +7061,7 @@ Vector Bot::CheckThrow(const Vector& start, Vector end)
 	float gravity = engine->GetGravity() * 0.55f;
 	float time = nadeVelocity.GetLengthSquared() / SquaredF(196.0f);
 
-	if (time < 0.01f)
+	if (!(time >= 0.01f) || !std::isfinite(time))
 		return nullvec;
 	else if (time > 2.0f)
 		time = 1.2f;

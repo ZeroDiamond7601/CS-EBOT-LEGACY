@@ -23,6 +23,7 @@
 //
 
 #include <core.h>
+#include <cerrno>
 
 //
 // TODO:
@@ -103,7 +104,7 @@ short FixedSigned16(float value, float scale)
 
 bool IsAlive(edict_t* ent)
 {
-	if (FNullEnt(ent))
+	if (ent == nullptr || ent->free || FNullEnt(ent))
 		return false; // reliability check
 
 	return (ent->v.deadflag == DEAD_NO) && (ent->v.health > 0) && (ent->v.movetype != MOVETYPE_NOCLIP);
@@ -201,7 +202,7 @@ Vector GetNearestWalkablePosition(const Vector& origin, edict_t* ent, bool retur
 // entity that has a bounding box has its center at the center of the bounding box itself.
 Vector GetEntityOrigin(edict_t* ent)
 {
-	if (FNullEnt(ent))
+	if (ent == nullptr || ent->free || FNullEnt(ent))
 		return nullvec;
 
 	Vector entityOrigin = ent->v.origin;
@@ -280,8 +281,8 @@ void DisplayMenuToClient(edict_t* ent, MenuText* menu)
 
 		for (int i = 0; i <= 9; ++i)
 		{
-			char item[] = "0.";
-			char colored[] = "\\r0.\\w";
+			char item[] = "0. ";
+			char colored[] = "\\r0.\\w ";
 			item[0] = colored[2] = static_cast<char>('0' + i);
 			tempText.Replace(item, colored);
 		}
@@ -473,6 +474,8 @@ edict_t* GetTrackedEntity(int slot)
 
 void SetEntityActionData(int i, int index, int team, int action, int serial)
 {
+	if (i < 0 || i >= entityNum)
+		return;
 	g_entityId[i] = index;
 	g_entitySerial[i] = serial;
 	g_entityTeam[i] = team;
@@ -695,25 +698,31 @@ const char* GetModName(void)
 // Create a directory tree
 void CreatePath(char* path)
 {
+	if (path == nullptr || *path == '\0')
+		return;
+
+	const auto ensureDirectory = [](const char* name) {
+#ifdef PLATFORM_WIN32
+		const int result = mkdir(name);
+#else
+		const int result = mkdir(name, 0777);
+#endif
+		return result == 0 || errno == EEXIST;
+	};
 	for (char* ofs = path + 1; *ofs; ofs++)
 	{
 		if (*ofs == '/')
 		{
 			// create the directory
 			*ofs = 0;
-#ifdef PLATFORM_WIN32
-			mkdir(path);
-#else
-			mkdir(path, 0777);
-#endif
-			* ofs = '/';
+			const bool created = ensureDirectory(path);
+			*ofs = '/';
+			if (!created)
+				return;
 		}
 	}
-#ifdef PLATFORM_WIN32
-	mkdir(path);
-#else
-	mkdir(path, 0777);
-#endif
+	if (!ensureDirectory(path))
+		ServerPrint("Could not create directory %s.", path);
 }
 
 // this is called at the start of each round
@@ -1051,6 +1060,18 @@ const char* GetWorldModelName(const edict_t* entity)
 int GetGameMode(void)
 {
 	return ebot_gamemod.GetInt();
+}
+
+int GetActiveBotTeamMask(int team)
+{
+	const int mode = GetGameMode();
+	if (g_gameVersion == HALFLIFE || mode == MODE_DM || mode == MODE_NOTEAM)
+		return 0;
+	if (team == TEAM_TERRORIST)
+		return HAZARD_TEAM_T;
+	if (team == TEAM_COUNTER)
+		return HAZARD_TEAM_CT;
+	return 0;
 }
 
 bool IsBreakable(edict_t* ent)
@@ -1729,6 +1750,9 @@ void MOD_AddLogEntry(int mod, char* format)
 // be filled with bot pointer, else with edict pointer(!).
 bool FindNearestPlayer(void** pvHolder, edict_t* to, float searchDistance, bool sameTeam, bool needBot, bool isAlive, bool needDrawn)
 {
+	if (pvHolder == nullptr)
+		return false;
+	*pvHolder = nullptr;
 	edict_t* ent = nullptr, * survive = nullptr; // pointer to temporaly & survive entity
 	float nearestPlayer = FLT_MAX; // nearest player
 
@@ -1760,7 +1784,7 @@ bool FindNearestPlayer(void** pvHolder, edict_t* to, float searchDistance, bool 
 	else
 		*pvHolder = reinterpret_cast <void*> (survive);
 
-	return true;
+	return *pvHolder != nullptr;
 }
 
 // this function called by the sound hooking code (in emit_sound) enters the played sound into

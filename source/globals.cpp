@@ -283,7 +283,8 @@ MenuText g_menus[28] =
 		"1. E-Bot Control\v"
 		"2. Features\v\v"
 		"3. Fill Server\v"
-		"4. End Round\v\v"
+		"4. End Round\v"
+		"5. Behavior Profiles\v\v"
 		"0. Exit"
 	},
 
@@ -536,6 +537,7 @@ MenuText g_menus[28] =
 		"5. Teleport to Waypoint\v"
 		"6. Delete Waypoint\v\v"
 		"7. Auto Put Waypoint Mode\v"
+		"8. Waypoint Menu Options\v"
 		"9. Save Waypoint\v"
 		"\v0. Exit"
 	},

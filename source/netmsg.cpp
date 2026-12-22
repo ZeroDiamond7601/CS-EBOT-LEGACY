@@ -177,18 +177,16 @@ void NetworkMsg::Execute(FieldType field, int value, const char* text)
         case 2:
             clip = value; // ammo currently in the clip for this weapon
 
-            if (m_bot != nullptr && id >= 0 && id < Const_MaxWeapons)
-            {
-                if (state != 0)
-                    m_bot->m_currentWeapon = id;
-                m_bot->m_ammoInClip[id] = clip;
-            }
+            if (m_bot != nullptr)
+                m_bot->UpdateWeapon(id, clip, state != 0);
             break;
         }
         break;
 
-    case NETMSG_AMMOX:
     case NETMSG_AMMOPICK:
+        // AmmoPickup is a delta for the HUD. AmmoX supplies the authoritative total.
+        break;
+    case NETMSG_AMMOX:
         switch (m_state)
         {
         case 0:
